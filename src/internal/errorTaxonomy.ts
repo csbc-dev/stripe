@@ -15,6 +15,7 @@
  */
 
 import type { StripeError } from "../types.js";
+import { sliceWithoutSplittingPair, toWellFormed } from "./wireText.js";
 
 /**
  * Stripe API object tokens (`card_error`, `invalid_request_error`, …) are
@@ -66,6 +67,27 @@ export const STRIPE_KNOWN_TYPES: ReadonlySet<string> = new Set([
  * from this package's own internal errors.
  */
 export const MAX_ERROR_MESSAGE_LENGTH: number = 512;
+
+/**
+ * The `message` of a sanitized `StripeError`, as both the Core
+ * (`_sanitizeError`) and the Shell (`_sanitizeStripeJsError`,
+ * `_setErrorStateFromUnknown`) build it: well-formed, then capped at
+ * `MAX_ERROR_MESSAGE_LENGTH` code units with a trailing `…` when cut.
+ *
+ * Well-formed because the message crosses the wire — in the Core's `error`
+ * update, in a command's `throw`, and in the `error` of `reportConfirmation`
+ * — and since `@wc-bindable/remote` 0.13 a string holding an unpaired
+ * surrogate is not a `JsonValue` (see `wireText.ts`). An unpaired surrogate
+ * in the raw text becomes U+FFFD, and the cut never separates the two halves
+ * of a pair, so the result is one unit shorter when it would have.
+ */
+export function clampErrorMessage(raw: string): string {
+  const text = toWellFormed(raw);
+  if (text.length <= MAX_ERROR_MESSAGE_LENGTH) return text;
+  // Reserve 1 unit for the ellipsis so the result is at most
+  // `MAX_ERROR_MESSAGE_LENGTH` long.
+  return sliceWithoutSplittingPair(text, MAX_ERROR_MESSAGE_LENGTH - 1) + "…";
+}
 
 /**
  * Assemble a `StripeError` that carries ONLY the optional fields holding a
@@ -130,20 +152,25 @@ export function summarizeUntrustedValue(value: unknown): string {
     // Two-stage cap. The first slice trims the raw char count to a
     // reasonable preview window; the second cap is applied AFTER
     // `JSON.stringify` because escaping can multiply the output size
-    // by ~6× — every emoji / supplementary-plane code point
-    // serializes as a 12-character `"\uHHHH\uHHHH"` surrogate-pair
-    // escape, and a 32-char emoji string can balloon to almost 200
-    // characters of JSON. The post-stringify cap (64) keeps the
-    // rendered diagnostic bounded regardless of the input's escape
-    // expansion. Truncated output ends with the same `..."` shape
-    // as the pre-stringify path so the abbreviation is visible.
+    // by ~6× — every control character and every unpaired surrogate
+    // serializes as a 6-character `\uHHHH` escape, so a 32-char string
+    // of them balloons to almost 200 characters of JSON. The
+    // post-stringify cap (64) keeps the rendered diagnostic bounded
+    // regardless of the input's escape expansion. Truncated output ends
+    // with the same `..."` shape as the pre-stringify path so the
+    // abbreviation is visible.
+    //
+    // Neither cut separates the halves of a surrogate pair (`JSON.stringify`
+    // keeps a pair as it is): the summary goes into `raiseError` messages,
+    // which cross the wire in a `throw`, and since @wc-bindable/remote 0.13
+    // a message holding an unpaired surrogate is replaced by a generic one.
     const POST_JSON_CAP = 64;
-    const clipped = value.length > 32 ? value.slice(0, 32) + "..." : value;
+    const clipped = value.length > 32 ? sliceWithoutSplittingPair(value, 32) + "..." : value;
     const json = JSON.stringify(clipped);
     if (json.length <= POST_JSON_CAP) return json;
     // Reserve 4 chars for `..."` terminator so the final string is a
     // syntactically-recognizable truncated quoted-string.
-    return json.slice(0, POST_JSON_CAP - 4) + '..."';
+    return sliceWithoutSplittingPair(json, POST_JSON_CAP - 4) + '..."';
   }
   return String(value);
 }

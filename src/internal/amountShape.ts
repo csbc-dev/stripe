@@ -1,4 +1,5 @@
 import { StripeAmount } from "../types.js";
+import { hasUnpairedSurrogate } from "./wireText.js";
 
 /**
  * Rebuild a provider-supplied amount into the observable `StripeAmount`
@@ -18,10 +19,11 @@ import { StripeAmount } from "../types.js";
  * a fetch timestamp) would otherwise ride along to the browser too.
  *
  * Rule: `value` must be a finite number and `currency` a non-empty
- * string; only those two fields are copied, in that order. Anything else
- * — a missing or mistyped field, `NaN` / `±Infinity`, a non-object —
- * returns `undefined`, which callers treat exactly like a provider that
- * reported no amount.
+ * string without an unpaired surrogate (since @wc-bindable/remote 0.13
+ * such a string is not a `JsonValue` either); only those two fields are
+ * copied, in that order. Anything else — a missing or mistyped field,
+ * `NaN` / `±Infinity`, a non-object — returns `undefined`, which callers
+ * treat exactly like a provider that reported no amount.
  *
  * `StripeSdkProvider`'s `extractAmount` already produces this shape from
  * Stripe's integer `amount` and ISO `currency`, so its values pass
@@ -31,6 +33,6 @@ export function toObservableAmount(value: unknown): StripeAmount | undefined {
   if (!value || typeof value !== "object") return undefined;
   const v = value as Record<string, unknown>;
   if (typeof v.value !== "number" || !Number.isFinite(v.value)) return undefined;
-  if (typeof v.currency !== "string" || v.currency === "") return undefined;
+  if (typeof v.currency !== "string" || v.currency === "" || hasUnpairedSurrogate(v.currency)) return undefined;
   return { value: v.value, currency: v.currency };
 }

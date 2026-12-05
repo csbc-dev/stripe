@@ -173,16 +173,16 @@ raw な authorizer 例外(ACL lookup 失敗、DB エラー、stack trace など)
 | provider が Stripe に届かない(code 無し) | なし | なし | code 無しの `error` | 一時的 / 保持 |
 | provider の `retrieveIntent` が object でない値(`null` 等)を返す | なし | なし | code 無しの `error` | 一時的 / 保持 |
 | code 無しで Core も publish しない(supersede、disposed Core 等) | なし | なし | なし | 一時的 / 保持 |
-| Core まで届かない(送信失敗・切断・producer 側の reject) | — | なし or `WC_BINDABLE_*` | なし(`WC_BINDABLE_*` の reject では窓の publish を見ない) | 一時的 / 保持 |
+| Core まで届かない(送信失敗・切断・producer 側の reject・未決の呼び出し数の上限) | — | なし、`WC_BINDABLE_*` または `WCB_REMOTE_PENDING_LIMIT` / `WCB_REMOTE_SHELL_PENDING_LIMIT` | なし(remote 層の code の reject では窓の publish を見ない) | 一時的 / 保持 |
 
 **retrieve 結果の形**: Core は `retrieveIntent` の結果のメンバーを読む前に、それが object(`null` でも配列でもない)であることを確かめる。object でなければ provider は intent について何も答えていないので、所有権検証も authorizer も実行できず、Core は決定に至っていない。Core は固定メッセージ `"[@csbc-dev/stripe] provider.retrieveIntent did not return an intent view object."` の `error` を `code` 無しで publish して同じものを throw し、`status = "idle"` / `loading = false` に戻す(上表のとおり一時的。provider の値は message に含めない)。object であっても `clientSecret` が文字列でなければ「provider が値を入れていない」と同じ扱いで、定数時間比較を省かずに通したうえで `resume_client_secret_mismatch`(決定的)になる。
 
 remote では reject の `code`(`@wc-bindable/remote` ≥ 0.10 で throw envelope に載る)に加え、**その resume の RPC を送った時点以降に、同じ接続で** Core が publish した `error`(`update`)の `code` も見る(throw に `code` を載せない 0.10 未満の producer への backstop。Core はどちらにも同じサニタイズ済み `code` を載せる)。この「送信時点の窓」は resume だけのものではなく、Shell が失敗を報告するすべての RPC に共通の規則である(§8「RPC の失敗の報告」)。このとき数えるのは non-null の `update` だけで、次は数えない:
 
-- **初期 `sync` の値と、それより前に届いた `update`**。producer は接続の最初に届いた `sync` に先に答えるため、これらはこの接続から送ったどの RPC よりも前の Core 状態である。post-redirect のページ読み込みでは resume は `_connectRemote` の直後、`sync` 応答が適用される前に送られる(proxy の既定 `preSyncBehavior: "eager"`。`"queue"` なら `sync` 適用直後に送られる)が、どちらでも基準は「`sync` 適用後」になる。Shell は client transport を薄く包んで `sync` フレームを識別する。
+- **初期 `sync` の値と、それより前に届いた `update`**。proxy は `sync` 応答を適用し終えるまで `sync` 要求以外を送らないので、これらはこの接続から送ったどの RPC よりも前の Core 状態である。post-redirect のページ読み込みでは resume は `_connectRemote` の直後、`sync` 応答が届く前に発行され、窓もその時点で取られる。proxy はその呼び出しを保留して `sync` 応答の適用後に送る(`@wc-bindable/remote` 0.11 から既定、0.13 からはこの動作のみ)ので、窓を取った後に `sync` の値が届く。Shell は client transport を薄く包んで、`sync` 応答の処理中に届いた値(snapshot と、proxy がその適用中に保留した `update`)を識別し、数えない。proxy は保留していた呼び出しを同じ `sync` 応答の処理の中で送るので、この区間は最初の送信の時点で(保留が無ければ処理の終わりに)閉じなければならない(MUST)。同期的に配送する transport では、保留されていた呼び出しに対する Core の publish が処理の終わる前に届き、それを snapshot と見なすと Shell が同じ失敗を重ねて報告する。`sync` 応答より前に届いた `update` は proxy が破棄するので(remote 0.12 以降)、`bind()` には届かない。
 - RPC 送信前から残っていた `error`、および `null`(各コマンド冒頭の `_setError(null)` はエラー報告ではない)。
 - 別の接続で publish されたもの(切断・再接続をまたぐ窓は無効)。
-- reject 自体が remote 層の失敗(`WC_BINDABLE_REMOTE_THROW` 以外の `WC_BINDABLE_*`)のときの、窓の中の publish。Core は resume を実行していないので、それは別の呼び出しの publish である。
+- reject 自体が remote 層の失敗(`WC_BINDABLE_REMOTE_THROW` 以外の `WC_BINDABLE_*`、および未決の呼び出し数の上限で断られたときの `WCB_REMOTE_PENDING_LIMIT` / `WCB_REMOTE_SHELL_PENDING_LIMIT`)のときの、窓の中の publish。Core は resume を実行していないので、それは別の呼び出しの publish である。
 
 remote の `el.error` も同じ窓で決める(§8 の規則 1 / 2): 送信後に Core が publish した `error` があればそれ(`declineCode` / `type` を含む完全形。ミラーが表示済み)、無ければ reject 自体をサニタイズしたもの。初期 `sync` が運んだ古い `error` や送信前に publish された `error` が、今回の失敗の代わりに表示されることはない。
 
@@ -622,17 +622,18 @@ wc-bindable-protocol remote の既存ワイヤ形式に乗る(新しい message 
 - consumer(Shell 側)— `invoke` / `setWithAck` の引数なら送信前に `WC_BINDABLE_INVALID_JSON_VALUE` で reject。
 - producer(Core 側)— プロパティ値なら `update` を警告付きで破棄し、`sync` では `getterFailures` に載せる(consumer は直前の値を保持する)。コマンド戻り値なら `WC_BINDABLE_INVALID_RETURN_VALUE` の throw に置き換わる。
 - `Date` / `NaN` / `±Infinity` / クラスインスタンス(`toJSON` を持っていても)/ `Map` なども同様に拒否される。トップレベルの `undefined` だけは、プロパティ値(`value` なしの `update`)とコマンド戻り値で許容される。
+- remote 0.13 以降は、対になっていないサロゲートを含む文字列(またはキー)も JsonValue ではなく、同様に拒否される。throw の `message` に含まれると、throw は Core の `code` を持たない汎用の `RemoteShellProxyError`(`WC_BINDABLE_REMOTE_THROW`)に置き換わる。
 
-本パッケージでは Shell が hint と confirmation report を省略形で組み立て(`_buildIntentHint`、`compactStripeError`)、Core がサニタイズ済み `StripeError` と `requestIntent` の戻り値を省略形で組み立て直す。独自 Shell を実装する場合も同じ規則に従うこと。
+本パッケージでは Shell が hint と confirmation report を省略形で組み立て(`_buildIntentHint`、`compactStripeError`)、Core がサニタイズ済み `StripeError` と `requestIntent` の戻り値を省略形で組み立て直す。`StripeError` の `message` は Core(`_sanitizeError`)でも Shell(`_sanitizeStripeJsError`、`_setErrorStateFromUnknown`)でも同じ規則で組み立てる: 対になっていないサロゲートを U+FFFD に置き換え、512 UTF-16 code unit を超えるときは末尾を `…` にして切るが、サロゲートペアの途中では切らない(その場合は 1 code unit 短くなる)。独自 Shell を実装する場合も同じ規則に従うこと。
 
-provider が返す値も Core が組み立て直してから observable に載せる。`createPaymentIntent` / `retrieveIntent` の `amount` と `retrieveIntent` の `paymentMethod` は、provider のオブジェクトをそのまま使わず、文書化された欄だけをコピーする(規則は §8.2)。独自 `IStripeProvider` が余計な欄(内部 ID 等)や JsonValue でないメンバー(`undefined` の欄、`Date`、`NaN` など)を含む値を返しても、それが wire に出ることはなく、`update` が破棄されたり `sync` の `getterFailures` に載ったりもしない。規則に合わない値は provider が返さなかったものとして扱う。`lastPaymentError` は `_sanitizeError` を通る(§6.3.1)。`retrieveIntent` の結果そのものが object でなければ(`null` 等)、Core はどの欄も読まず「答えが無かった」ものとして扱う(3DS resume は `code` 無しで失敗、processing の reconcile と succeeded 分岐・webhook の補完は何も変えない。§4 / §6.4)。
+provider が返す値も Core が組み立て直してから observable に載せる。`createPaymentIntent` / `retrieveIntent` の `amount` と `retrieveIntent` の `paymentMethod` は、provider のオブジェクトをそのまま使わず、文書化された欄だけをコピーする(規則は §8.2)。独自 `IStripeProvider` が余計な欄(内部 ID 等)や JsonValue でないメンバー(`undefined` の欄、`Date`、`NaN`、対になっていないサロゲートを含む文字列など)を含む値を返しても、それが wire に出ることはなく、`update` が破棄されたり `sync` の `getterFailures` に載ったりもしない。規則に合わない値は provider が返さなかったものとして扱う。`lastPaymentError` は `_sanitizeError` を通る(§6.3.1)。`retrieveIntent` の結果そのものが object でなければ(`null` 等)、Core はどの欄も読まず「答えが無かった」ものとして扱う(3DS resume は `code` 無しで失敗、processing の reconcile と succeeded 分岐・webhook の補完は何も変えない。§4 / §6.4)。
 
-**エラーの伝達**: コマンドが reject したとき、throw envelope は `name` / `message` / `stack` に加えて、remote 0.10 以降は producer が付けた文字列 `code` も運ぶ(`WC_BINDABLE_` 接頭辞の application code は `WC_BINDABLE_REMOTE_THROW` に置換される)。非 `Error` の throw は `name: "NonErrorThrow"` の `Error` として届く。`declineCode` / `type` は envelope に乗らないため、完全な `StripeError` は Core が throw の直前に publish する `error` の `update`(§8.2)から読む。Shell は受け取った `code` を Stripe taxonomy(小文字のみ)で allowlist するので、remote 層が合成する大文字の `WC_BINDABLE_*` code が `el.error.code` に現れることはない。
+**エラーの伝達**: コマンドが reject したとき、throw envelope は `name` / `message` に加えて、remote 0.10 以降は producer が付けた文字列 `code` も運ぶ(`WC_BINDABLE_` 接頭辞の application code は `WC_BINDABLE_REMOTE_THROW` に置換される)。`stack` / `cause` は remote 0.11 以降、サーバーが `RemoteShellProxy` に `includeStack` / `includeCause` を指定したときだけ載る。非 `Error` の throw は `name: "NonErrorThrow"` の `Error` として届く。`declineCode` / `type` は envelope に乗らないため、完全な `StripeError` は Core が throw の直前に publish する `error` の `update`(§8.2)から読む。Shell は受け取った `code` を Stripe taxonomy(小文字のみ)で allowlist するので、remote 層が合成する大文字の `WC_BINDABLE_*` / `WCB_REMOTE_*` code が `el.error.code` に現れることはない。
 
 **RPC の失敗の報告(送信時点の窓)**: Shell が Core に送る RPC のうち、失敗を `el.error` に報告するもの(`prepare()` の `requestIntent`、3DS 復帰の `resumeIntent`、入力の `setWithAck`)は、送信の直前に「窓」(その接続と、その時点までに Core が publish した `error` の数、Shell が報告した WebSocket 切断の数)を取る。reject を受けたら次の規則で報告者を決め、1 つの失敗につき `stripe-checkout:error` を 1 回だけ dispatch する:
 
 1. 送信後に**同じ接続で** Core が non-null の `error` を publish しており、かつ reject が remote 層の失敗でない → その publish が今回の失敗の報告である。`bind()` のミラーが `declineCode` / `type` を含む完全形で既に 1 回 dispatch しているので、Shell は何もしない(Core は `_setError` で publish してから throw し、producer は `update` を `throw` より先に送るので、reject が届いた時点でミラーは適用済み)。
-2. それ以外 → Shell が reject をサニタイズして 1 回報告する。該当するのは、Core が publish せずに reject したとき(validation の `raiseError`、dispose 済みの Core、generation の supersede、同じ値で dedup された `_setError`)、remote 層の失敗(`WC_BINDABLE_` 接頭辞の code。ただし Core の throw を表しうる `WC_BINDABLE_REMOTE_THROW` は除く。consumer 側の `_TIMEOUT` / `_DISPOSED` / `_TERMINAL_FAILURE` / 送信前の `_INVALID_JSON_VALUE`、producer が Core に触れる前に返す `_UNDECLARED_COMMAND` / `_UNDECLARED_INPUT` / `_PROTOCOL_ERROR` など)、窓を取った接続が切断・置換された後に届いた reject である。
+2. それ以外 → Shell が reject をサニタイズして 1 回報告する。該当するのは、Core が publish せずに reject したとき(validation の `raiseError`、dispose 済みの Core、generation の supersede、同じ値で dedup された `_setError`)、remote 層の失敗(`WC_BINDABLE_` 接頭辞の code。ただし Core の throw を表しうる `WC_BINDABLE_REMOTE_THROW` は除く。consumer 側の `_TIMEOUT` / `_DISPOSED` / `_TERMINAL_FAILURE` / `_SYNC_TIMEOUT`(`sync` 応答が `syncTimeoutMs` 以内に来ない。remote 0.12 までは `_PROTOCOL_ERROR`)/ 拒否した `sync` 応答や不正な応答の `_PROTOCOL_ERROR` / 送信前の `_INVALID_JSON_VALUE`、producer が Core に触れる前に返す `_UNDECLARED_COMMAND` / `_UNDECLARED_INPUT` / `_PROTOCOL_ERROR` など。加えて、未決の呼び出し数の上限で呼び出しを始めずに断ったときの `WCB_REMOTE_PENDING_LIMIT`(consumer の `maxPendingInvocations`。送信されない)と `WCB_REMOTE_SHELL_PENDING_LIMIT`(producer の `maxPendingCalls`)。どちらの上限も remote 0.13 から既定で有効)、窓を取った接続が切断・置換された後に届いた reject である。
 
 **切断の後に届いた reject**: 規則 1 / 2 より先に判定する。送信後に WebSocket の切断を Shell が報告していれば(`code: "transport_unavailable"`。Shell の `_connectionFailureSeq` が窓の値から進んでいる)、その RPC の reject は切断の結果(切断で proxy を破棄したときの `WC_BINDABLE_DISPOSED` など)なので報告しない。切断 1 回につき `stripe-checkout:error` は `transport_unavailable` の 1 回だけで、`el.error` もそれのまま残る。RPC 自体(`prepare()` など)は従来どおりその reject で失敗する。3DS resume の分類は変わらない(`WC_BINDABLE_*` の reject は一時的で、URL は残る)。切断の後に始めた RPC は窓が切断より後なので、その失敗(`no core attached` など)は別の失敗として報告される。s3-uploader と同じ規則。
 
@@ -668,8 +669,8 @@ best-effort の RPC(submit 後の `reportConfirmation`、孤児 intent の `canc
 
 - `status` — `"idle" | "collecting" | "processing" | "requires_action" | "succeeded" | "failed"`
 - `loading` — `boolean`
-- `amount` — `{ value: number, currency: string } | null`(payment mode のみ populate)。Core が組み立てた値で、`value` は有限の number、`currency` は空でない文字列、この 2 欄以外は持たない。provider の `amount` がこれに合わなければ返されなかったものとして扱う(retrieve 由来なら直前の値を保ち、`requestIntent` なら `null`)。
-- `paymentMethod` — `{ id, brand, last4 } | null`。Core が組み立てた値で、3 欄とも空でない文字列(長さ上限 `id` 128 / `brand` 64 / `last4` 8)、この 3 欄以外は持たない。Shell の report と provider の retrieve のどちらから来た値も同じ規則で、合わなければ返されなかったものとして扱う(report なら server-side retrieve に回り、retrieve 由来なら直前の値を保つ)。
+- `amount` — `{ value: number, currency: string } | null`(payment mode のみ populate)。Core が組み立てた値で、`value` は有限の number、`currency` は対になっていないサロゲートを含まない空でない文字列、この 2 欄以外は持たない。provider の `amount` がこれに合わなければ返されなかったものとして扱う(retrieve 由来なら直前の値を保ち、`requestIntent` なら `null`)。
+- `paymentMethod` — `{ id, brand, last4 } | null`。Core が組み立てた値で、3 欄とも空でない文字列(長さ上限 `id` 128 / `brand` 64 / `last4` 8。対になっていないサロゲートを含まない)、この 3 欄以外は持たない。Shell の report と provider の retrieve のどちらから来た値も同じ規則で、合わなければ返されなかったものとして扱う(report なら server-side retrieve に回り、retrieve 由来なら直前の値を保つ)。
 - `intentId` — `string | null`
 - `error` — `{ code?, declineCode?, message, type? } | null`(欠けた欄はキーごと省略。`undefined` の欄は持たない)
 
@@ -782,12 +783,13 @@ packages/stripe/
 
 - npm scope: `@csbc-dev/stripe`
 - tag: `<stripe-checkout>`
-- dependencies: `@wc-bindable/core` / `@wc-bindable/remote`(`^0.10.0`。remote は §8 の JsonValue 要件を強制する。サーバー側で `RemoteShellProxy` を自前で組む場合も 0.10 以降を使う)
+- dependencies: `@wc-bindable/core` / `@wc-bindable/remote`(`^0.14.0`。remote は §8 の JsonValue 要件を強制する。サーバー側で `RemoteShellProxy` を自前で組む場合も 0.10 以降を使う。0.14 の client が相互運用を保証するのは 0.10 以降のサーバーである)
+- engines: Node.js 22 以降(`engines.node >=22`。`@wc-bindable/*` 0.13 以降が同じ下限を宣言している)
 - peerDependencies: `stripe`(server Provider が使う。optional: true)、`@stripe/stripe-js`(Shell がロードに使う。optional: true)
 
 ### 11.1 Runtime requirements(server entry)
 
-`@csbc-dev/stripe/server`(= `StripeCore` / `StripeSdkProvider`) は **Node.js 専用**である:
+`@csbc-dev/stripe/server`(= `StripeCore` / `StripeSdkProvider`) は **Node.js 専用**で、Node.js 22 以降を要する(§11 の engines):
 
 - `StripeCore` は `clientSecret` 定数時間比較に `node:crypto` の `timingSafeEqual` と `Buffer` を使う(`src/core/StripeCore.ts` の `clientSecretEquals`)。
 - `StripeSdkProvider` は `stripe` (stripe-node) を直接ロードする。stripe-node は内部で Node-only モジュール (`node:https`, `node:zlib`, `node:tls`) を使う。

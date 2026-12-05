@@ -1,4 +1,5 @@
 import { StripePaymentMethod } from "../types.js";
+import { hasUnpairedSurrogate } from "./wireText.js";
 
 /**
  * Per-field length cap for the validated `StripePaymentMethod` view.
@@ -18,6 +19,18 @@ import { StripePaymentMethod } from "../types.js";
  * logs / UI sinks the same way an unbounded `error.message` would.
  */
 const _PM_FIELD_MAX_LENGTH = { id: 128, brand: 64, last4: 8 } as const;
+
+/**
+ * Every field must also be well-formed text (no unpaired surrogate). The
+ * view crosses the wire both ways — the Shell's `reportConfirmation` and the
+ * Core's `paymentMethod` update — and since @wc-bindable/remote 0.13 such a
+ * string is not a `JsonValue`: the consumer would reject the whole report
+ * before sending it, and the producer would drop the update. A field that is
+ * not is a malformed shape like any other, so the view counts as absent.
+ */
+function isWireText(...fields: string[]): boolean {
+  return fields.every((field) => !hasUnpairedSurrogate(field));
+}
 
 /**
  * Rebuild an externally-supplied `StripePaymentMethod`-shaped value into
@@ -49,7 +62,8 @@ const _PM_FIELD_MAX_LENGTH = { id: 128, brand: 64, last4: 8 } as const;
  * leaves the current value in place for the webhook fold to fill.
  *
  * Rejection policy (deliberately strict): a malformed shape — wrong
- * field type, missing field, oversize string — is rejected WHOLESALE.
+ * field type, missing field, oversize string, a string with an unpaired
+ * surrogate (`isWireText`) — is rejected WHOLESALE.
  * We do NOT pass partial shapes (e.g. id-only) through to the
  * observable surface, because a half-populated `paymentMethod` renders
  * "Visa •• " in UIs that template `${brand} •• ${last4}` and a wrong-
@@ -69,6 +83,7 @@ export function toObservablePaymentMethod(value: unknown): StripePaymentMethod |
   if (id.length > _PM_FIELD_MAX_LENGTH.id) return undefined;
   if (brand.length > _PM_FIELD_MAX_LENGTH.brand) return undefined;
   if (last4.length > _PM_FIELD_MAX_LENGTH.last4) return undefined;
+  if (!isWireText(id, brand, last4)) return undefined;
   // Drop any extra keys: only the three documented fields propagate.
   // Otherwise a `__proto__` / `toJSON` / extension key on the wire would
   // pollute the surface even though TypeScript narrowed to
@@ -120,6 +135,7 @@ export function extractCardPaymentMethod(obj: Record<string, unknown>): StripePa
       if (id.length > _PM_FIELD_MAX_LENGTH.id) return undefined;
       if (brand.length > _PM_FIELD_MAX_LENGTH.brand) return undefined;
       if (last4.length > _PM_FIELD_MAX_LENGTH.last4) return undefined;
+      if (!isWireText(id, brand, last4)) return undefined;
       return { id, brand, last4 };
     }
   }

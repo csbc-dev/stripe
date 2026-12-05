@@ -3051,6 +3051,8 @@ describe("StripeCore", () => {
       ["currency undefined", { value: 2500, currency: undefined }],
       ["currency empty", { value: 2500, currency: "" }],
       ["currency as a number", { value: 2500, currency: 840 }],
+      // Not a JsonValue since @wc-bindable/remote 0.13: the update would be dropped.
+      ["currency with an unpaired surrogate", { value: 2500, currency: "us\uD800" }],
       ["a Date", new Date(0)],
       ["an array", [2500, "usd"]],
       ["a bare number", 2500],
@@ -3062,6 +3064,9 @@ describe("StripeCore", () => {
       ["brand empty", { id: "pm_bad", brand: "", last4: "4242" }],
       ["id as a number", { id: 42, brand: "visa", last4: "4242" }],
       ["id over the length cap", { id: "pm_" + "x".repeat(200), brand: "visa", last4: "4242" }],
+      // Not a JsonValue since @wc-bindable/remote 0.13: the update would be dropped.
+      ["brand with an unpaired high surrogate", { id: "pm_bad", brand: "visa\uD83D", last4: "4242" }],
+      ["last4 with an unpaired low surrogate", { id: "pm_bad", brand: "visa", last4: "\uDE004242" }],
       ["a bare pm id string", "pm_bare"],
       ["a Date", new Date(0)],
       ["null", null],
@@ -3817,6 +3822,40 @@ describe("StripeCore", () => {
       // code / type must still pass through.
       expect(c.error?.code).toBe("card_declined");
       expect(c.error?.type).toBe("StripeCardError");
+    });
+
+    it.each([
+      // 510 units, then an emoji: the 511-unit cut would keep only its high half.
+      ["the cut would split a surrogate pair", "A".repeat(510) + "😀" + "B".repeat(20), "A".repeat(510) + "…"],
+      // A pair just before the cut stays whole.
+      ["a pair ends right at the cut", "A".repeat(509) + "😀" + "B".repeat(20), "A".repeat(509) + "😀" + "…"],
+      ["the raw message holds unpaired surrogates", "Card \uDC00 declined \uD800", "Card \uFFFD declined \uFFFD"],
+    ])("the sanitized message is well-formed text when %s (regression: @wc-bindable/remote >= 0.13)", async (_label, raw, expected) => {
+      // Since 0.13 a string holding an unpaired surrogate is not a
+      // JsonValue: the producer would drop this `error` update and replace
+      // the throw with a generic one that has no `code`.
+      const c = new StripeCore(provider);
+      c.registerIntentBuilder(() => ({ mode: "payment", amount: 1000, currency: "usd" }));
+      provider.paymentError = Object.assign(new Error(raw), { type: "card_error", code: "card_declined" });
+      const thrown = await c.requestIntent({ mode: "payment", hint: {} }).then(() => null, (e: unknown) => e);
+      expect(c.error).toEqual({ code: "card_declined", type: "card_error", message: expected });
+      expect(c.error!.message.length).toBeLessThanOrEqual(512);
+      expect(isJsonValue(c.error)).toBe(true);
+      expect((thrown as Error).message).toBe(expected);
+    });
+
+    it("an input-validation message never ends in half a surrogate pair (regression: @wc-bindable/remote >= 0.13)", async () => {
+      // `summarizeUntrustedValue` caps the JSON-quoted value at 64 chars.
+      // `JSON.stringify` escapes a control character as six ASCII chars but
+      // keeps a pair as it is, so here the cut lands right after the high
+      // half of the emoji. The message crosses the wire in a `throw`, where
+      // an unpaired surrogate would replace it with a generic one.
+      const value = "\u0001".repeat(9) + "xxxx" + "😀" + "y".repeat(10);
+      const thrown = await core.requestIntent({ mode: value as any, hint: {} }).then(() => null, (e: unknown) => e);
+      const msg = (thrown as Error).message;
+      expect(msg).toMatch(/mode must be/);
+      expect(msg).toContain('xxxx..."');
+      expect(isJsonValue(msg)).toBe(true);
     });
 
     describe("wire shape: absent fields are omitted, not undefined (@wc-bindable/remote >= 0.10)", () => {

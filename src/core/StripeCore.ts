@@ -13,7 +13,7 @@ import {
   STRIPE_ERROR_CODE_RE,
   STRIPE_CLASS_NAME_RE,
   STRIPE_KNOWN_TYPES,
-  MAX_ERROR_MESSAGE_LENGTH,
+  clampErrorMessage,
   summarizeUntrustedValue,
   compactStripeError,
 } from "../internal/errorTaxonomy.js";
@@ -203,7 +203,6 @@ export class StripeCore extends EventTarget {
   private static readonly _STRIPE_ERROR_CODE_RE = STRIPE_ERROR_CODE_RE;
   private static readonly _STRIPE_CLASS_NAME_RE = STRIPE_CLASS_NAME_RE;
   private static readonly _STRIPE_KNOWN_TYPES = STRIPE_KNOWN_TYPES;
-  private static readonly _MAX_ERROR_MESSAGE_LENGTH: number = MAX_ERROR_MESSAGE_LENGTH;
   // Re-exposed from `./wcBindable.ts` so existing `StripeCore.wcBindable`
   // references keep compiling; the Shell's module graph imports from the
   // dedicated wcBindable module directly to avoid dragging `node:crypto`
@@ -813,13 +812,12 @@ export class StripeCore extends EventTarget {
     // wire / DOM / log sinks. Truncation preserves the shape (`StripeError`
     // .message is always a string) while trading prefix visibility for
     // bounded cost. Ellipsis makes the truncation visible at the UI level
-    // so operators notice an oversized message.
-    const truncateMessage = (msg: string): string => {
-      if (msg.length <= StripeCore._MAX_ERROR_MESSAGE_LENGTH) return msg;
-      // Reserve 1 char for the ellipsis so the final string length equals
-      // `_MAX_ERROR_MESSAGE_LENGTH`.
-      return msg.slice(0, StripeCore._MAX_ERROR_MESSAGE_LENGTH - 1) + "…";
-    };
+    // so operators notice an oversized message. `clampErrorMessage` also
+    // keeps the text well-formed (no unpaired surrogate, the cut never
+    // splits a pair): since @wc-bindable/remote 0.13 a message holding one
+    // would make the producer drop the `error` update and replace the
+    // `throw` with a generic one that carries no `code`.
+    const truncateMessage = clampErrorMessage;
 
     if (err && typeof err === "object") {
       const e = err as Record<string, unknown>;
