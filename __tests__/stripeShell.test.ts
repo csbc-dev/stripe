@@ -125,7 +125,7 @@ const NO_VIEW_MESSAGE = "[@csbc-dev/stripe] provider.retrieveIntent did not retu
 
 /**
  * WebSocket stand-in bridged to a server-side `RemoteShellProxy`, so the
- * Shell's real `_initRemote` path (its `onFail` handler + the 0.10
+ * Shell's real `_initRemote` path (its `onFail` handler + the
  * `WebSocketClientTransport` + `RemoteCoreProxy`) runs end to end. Same
  * harness as s3-uploader's, plus `signal` support: the Shell registers its
  * socket listeners with an `AbortSignal`. Listener dispatch follows the DOM
@@ -1846,7 +1846,7 @@ describe("<stripe-checkout> Shell", () => {
       // would strip the URL and latch `_resumed = true`. Only an error the
       // Core publishes AFTER this resume was sent may inform the
       // classification (see also "3DS resume failure classification:
-      // remote matches local", which covers a resume sent before the
+      // remote matches local", which covers a resume issued before the
       // initial sync).
       //
       // Build-up order is important: start with an empty URL and NO
@@ -2408,7 +2408,7 @@ describe("<stripe-checkout> Shell", () => {
       // and a command return becomes WC_BINDABLE_INVALID_RETURN_VALUE).
       // Under 0.4, `JSON.stringify` silently dropped such members, so the
       // Shell / Core shapes below used to work. These tests run the real
-      // 0.10 RemoteCoreProxy (built by `_connectRemote`) against a real
+      // RemoteCoreProxy (built by `_connectRemote`) against a real
       // RemoteShellProxy, record the client→server frames, and spy on the
       // producer's logger so a dropped value fails the test loudly.
 
@@ -2655,6 +2655,105 @@ describe("<stripe-checkout> Shell", () => {
         }
       });
 
+      describe("well-formed text: no unpaired surrogate reaches the wire (@wc-bindable/remote >= 0.13, regression)", () => {
+        // Since 0.13 a string holding an unpaired surrogate is not a
+        // JsonValue. Error messages are capped at 512 code units, and the
+        // plain `slice` that did it could end between the two halves of an
+        // emoji. The producer then dropped the Core's `error` update and
+        // replaced the throw with a generic one that lost the code; the
+        // consumer refused a `reportConfirmation` carrying such a message
+        // (only logged), so the Core never recorded the decline.
+        const LONG = "a".repeat(510) + "😀" + "b".repeat(20); // a 511-unit cut lands between the emoji's halves
+        const CLAMPED = "a".repeat(510) + "…";
+
+        it("a provider error whose message is cut reaches the browser as the Core's update, code intact", async () => {
+          provider.createPaymentIntent = async () => {
+            throw Object.assign(new Error(LONG), { type: "card_error", code: "card_declined" });
+          };
+          el = createEl({ mode: "payment" });
+          const { client, server } = createRecordingTransportPair();
+          const { logger, messages } = createWireLogger();
+          const shellProxy = new RemoteShellProxy(core, server, { logger });
+          try {
+            el._connectRemote(client);
+            await flushTransport(2);
+            el.setAttribute("publishable-key", "pk_test_long_message");
+            await expect(el.prepare()).rejects.toMatchObject({ code: "card_declined", message: CLAMPED });
+            await flushTransport(2);
+
+            const expected = { code: "card_declined", type: "card_error", message: CLAMPED };
+            expect(core.error).toEqual(expected);
+            expect(el.error).toEqual(expected);
+            expect((el as unknown as { _hasLocalError: boolean })._hasLocalError).toBe(false);
+            expect(messages).toEqual([]);
+          } finally {
+            shellProxy.dispose();
+          }
+        });
+
+        it.each([
+          ["is cut in the middle of an emoji", LONG, CLAMPED],
+          ["holds an unpaired surrogate", "Declined \uD800 card.", "Declined \uFFFD card."],
+        ])("a decline whose Stripe.js message %s still reaches the Core as reportConfirmation", async (_label, raw, message) => {
+          fakes.setConfirmResult({ error: { type: "card_error", code: "card_declined", message: raw } });
+          el = createEl({ mode: "payment" });
+          const { client, server, sent } = createRecordingTransportPair();
+          const { logger, messages } = createWireLogger();
+          const shellProxy = new RemoteShellProxy(core, server, { logger });
+          try {
+            el._connectRemote(client);
+            await flushTransport(2);
+            el.setAttribute("publishable-key", "pk_test_wellformed_report");
+            await el.prepare();
+            await el.submit();
+            await flushTransport(4);
+
+            const [report] = cmdArgs(sent, "reportConfirmation") as [{ outcome: string; error: Record<string, unknown> }];
+            expect(report.outcome).toBe("failed");
+            expect(report.error.message).toBe(message);
+            const expected = { code: "card_declined", type: "card_error", message };
+            expect(core.status).toBe("failed");
+            expect(core.error).toEqual(expected);
+            expect(el.status).toBe("failed");
+            expect(el.error).toEqual(expected);
+            expect(messages).toEqual([]);
+          } finally {
+            shellProxy.dispose();
+          }
+        });
+
+        it("an expanded payment_method with an unpaired surrogate is left out of the report; the Core retrieves it", async () => {
+          fakes.setConfirmResult({
+            paymentIntent: {
+              id: "pi_shell",
+              status: "succeeded",
+              payment_method: { id: "pm_odd", card: { brand: "visa\uD800", last4: "4242" } },
+            },
+          });
+          el = createEl({ mode: "payment" });
+          const { client, server, sent } = createRecordingTransportPair();
+          const { logger, messages } = createWireLogger();
+          const shellProxy = new RemoteShellProxy(core, server, { logger });
+          try {
+            el._connectRemote(client);
+            await flushTransport(2);
+            el.setAttribute("publishable-key", "pk_test_wellformed_pm");
+            await el.prepare();
+            await el.submit();
+            await flushTransport(4);
+
+            const [report] = cmdArgs(sent, "reportConfirmation") as [Record<string, unknown>];
+            expect(report).toEqual({ intentId: "pi_shell", outcome: "succeeded" });
+            expect(core.status).toBe("succeeded");
+            expect(provider.retrieveCalls).toEqual([{ mode: "payment", id: "pi_shell" }]);
+            expect(el.paymentMethod).toEqual({ id: "pm_retrieved", brand: "visa", last4: "4242" });
+            expect(messages).toEqual([]);
+          } finally {
+            shellProxy.dispose();
+          }
+        });
+      });
+
       it("an error already on the Core is delivered by the initial sync, not listed in getterFailures (S3)", async () => {
         provider.createPaymentIntent = async () => {
           throw Object.assign(new Error("Could not connect to Stripe."), { type: "StripeConnectionError" });
@@ -2719,7 +2818,7 @@ describe("<stripe-checkout> Shell", () => {
         // `getterFailures` on `sync`), so the browser kept a stale value;
         // an extra member (an internal id) reached the browser. Every path
         // that folds a retrieve result is driven here through the real
-        // 0.10 proxy pair: the 3DS resume, the processing reconcile, the
+        // proxy pair: the 3DS resume, the processing reconcile, the
         // server-side paymentMethod fallback, and the webhook fallback.
 
         const dirtyAmount = (value = 2500, currency = "usd"): StripeAmount => ({
@@ -3069,12 +3168,12 @@ describe("<stripe-checkout> Shell", () => {
     // both modes. Remote used to diverge in two ways:
     //   1. "the Core answered" was read off ANY `error` delivery since the
     //      resume started — null clears and the initial `sync` snapshot
-    //      included. On a post-redirect page load the resume goes out
+    //      included. On a post-redirect page load the resume is issued
     //      before the snapshot arrives, so every remote resume failure,
     //      even one that never touched the Core's state, consumed the URL.
     //   2. A code-less provider failure (the Core publishes it before
     //      throwing) consumed the URL in remote mode but kept it locally.
-    // The remote runs below use the real 0.10 RemoteCoreProxy (built by
+    // The remote runs below use the real RemoteCoreProxy (built by
     // `_connectRemote`) against a real RemoteShellProxy.
 
     const INTENT = "pi_parity";
@@ -3191,7 +3290,7 @@ describe("<stripe-checkout> Shell", () => {
       },
     ];
 
-    type RunKind = "local" | "remote (resume sent before sync)" | "remote (resume sent after sync)" | "remote, stale error in the initial sync";
+    type RunKind = "local" | "remote (resume issued before sync)" | "remote (resume issued after sync)" | "remote, stale error in the initial sync";
 
     async function primeStaleCoreError(): Promise<void> {
       // A prior failed resume leaves a decisive-looking error on the Core;
@@ -3221,14 +3320,15 @@ describe("<stripe-checkout> Shell", () => {
         } else {
           const { client, server } = createMockTransportPair();
           shellProxy = new RemoteShellProxy(core, server);
-          if (kind === "remote (resume sent after sync)") {
+          if (kind === "remote (resume issued after sync)") {
             el._connectRemote(client);
             await flushTransport(4);
             setUrlSearch(redirect);
             await (el as unknown as { _resumeFromRedirect: () => Promise<void> })._resumeFromRedirect();
           } else {
-            // `_connectRemote` fires the resume synchronously, before the
-            // producer's `sync` response has been applied.
+            // `_connectRemote` issues the resume synchronously, before the
+            // producer's `sync` response has been applied (the proxy holds the
+            // call until then; its error window is taken now).
             setUrlSearch(redirect);
             el._connectRemote(client);
           }
@@ -3247,8 +3347,8 @@ describe("<stripe-checkout> Shell", () => {
 
     const kinds: RunKind[] = [
       "local",
-      "remote (resume sent before sync)",
-      "remote (resume sent after sync)",
+      "remote (resume issued before sync)",
+      "remote (resume issued after sync)",
       "remote, stale error in the initial sync",
     ];
 
@@ -3265,11 +3365,19 @@ describe("<stripe-checkout> Shell", () => {
 
     it("pre-sync resume: neither the sync snapshot nor an update before it counts as the Core's answer", async () => {
       // The Core already holds a decisive-looking error (initial sync), the
-      // producer pushes another one before answering `sync`, and the
+      // producer forwards another one before it answers `sync`, and the
       // resume itself is rejected before the Core touches its state — so
       // the Core publishes nothing for it. Nothing here is an answer to
       // the resume: the URL must stay for a retry, and `el.error` must be
       // the resume's own failure.
+      //
+      // The resume is issued synchronously by `_connectRemote`, before any
+      // frame has arrived, so its error window predates the snapshot.
+      // @wc-bindable/remote holds the call until the `sync` response has
+      // been applied (the default since 0.11, the only behavior since 0.13)
+      // and drops an `update` that arrives before that response (since
+      // 0.12). Up to 0.10 the resume went out before the snapshot and the
+      // early update reached `bind()`; the Shell had to exclude both itself.
       await primeStaleCoreError();
       core.dispose();
 
@@ -3285,34 +3393,45 @@ describe("<stripe-checkout> Shell", () => {
           handler(msg);
         }),
       };
-      let injected = false;
+      // A real producer forwards a Core change the moment it happens, so a
+      // change made before it reads the `sync` request lands ahead of the
+      // response on the ordered channel. Model that: forward a decisive
+      // error just before the shell sees the request.
       const server: ServerTransport = {
-        send: (msg) => {
-          if (msg.type === "sync" && !injected) {
-            injected = true;
+        send: (msg) => pair.server.send(msg),
+        onMessage: (handler) => pair.server.onMessage((msg) => {
+          if (msg.type === "sync") {
             pair.server.send({ type: "update", name: "error", value: { code: "resource_missing", message: "published before sync" } });
           }
-          pair.server.send(msg);
-        },
-        onMessage: (handler) => pair.server.onMessage(handler),
+          handler(msg);
+        }),
       };
 
       setUrlSearch(`?payment_intent=${INTENT}&payment_intent_client_secret=${URL_SECRET}`);
       el = createEl({ mode: "payment" });
+      const errorEvents: unknown[] = [];
+      el.addEventListener("stripe-checkout:error", (e) => errorEvents.push((e as CustomEvent).detail));
       const shellProxy = new RemoteShellProxy(core, server);
       try {
         el._connectRemote(client);
+        // The resume has started (and taken its window) before any frame arrived.
+        expect((el as unknown as { _resuming: boolean })._resuming).toBe(true);
+        order.push("resume issued");
         await flushTransport(8);
 
-        // The resume really went out before the snapshot arrived.
-        expect(order.indexOf("send:resumeIntent")).toBeGreaterThanOrEqual(0);
-        expect(order.indexOf("send:resumeIntent")).toBeLessThan(order.indexOf("recv:sync"));
+        // Issued before the snapshot, sent after it; the early update came first.
+        expect(order[0]).toBe("resume issued");
+        expect(order.indexOf("recv:update:error")).toBeGreaterThan(0);
         expect(order.indexOf("recv:update:error")).toBeLessThan(order.indexOf("recv:sync"));
-        expect(order).toContain("recv:throw");
+        expect(order.indexOf("send:resumeIntent")).toBeGreaterThan(order.indexOf("recv:sync"));
+        expect(order.indexOf("recv:throw")).toBeGreaterThan(order.indexOf("send:resumeIntent"));
+        // The update that arrived before `sync` never reached the element.
+        expect(errorEvents).not.toContainEqual(expect.objectContaining({ message: "published before sync" }));
 
         expect((el as unknown as { _resumed: boolean })._resumed).toBe(false);
         expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(true);
         expect(el.error).toEqual({ message: DISPOSED_MESSAGE });
+        expect(errorEvents.filter((d) => d !== null).at(-1)).toEqual({ message: DISPOSED_MESSAGE });
       } finally {
         shellProxy.dispose();
       }
@@ -3355,6 +3474,39 @@ describe("<stripe-checkout> Shell", () => {
         expect(el.error).toEqual({ message: 'Command "resumeIntent" is not declared in wcBindable.commands' });
       } finally {
         shellProxy.dispose();
+      }
+    });
+
+    it("a server that never answers `sync`: the held resume fails after 30 s (WC_BINDABLE_SYNC_TIMEOUT) and keeps the URL (@wc-bindable/remote >= 0.13)", async () => {
+      // The proxy holds the resume until the `sync` response arrives and
+      // gives up on the response after `syncTimeoutMs` (30 s by default).
+      // That is a remote-layer failure: the Core never saw the resume, so
+      // the URL stays for a retry, and the upper-case code stays off
+      // `el.error.code`.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const sent: ClientMessage[] = [];
+      const client: ClientTransport = { send: (m) => { sent.push(m); }, onMessage: () => {} };
+      setUrlSearch(`?payment_intent=${INTENT}&payment_intent_client_secret=${URL_SECRET}`);
+      el = createEl({ mode: "payment" });
+      const errorEvents: unknown[] = [];
+      el.addEventListener("stripe-checkout:error", (e) => errorEvents.push((e as CustomEvent).detail));
+      try {
+        el._connectRemote(client);
+        expect((el as unknown as { _resuming: boolean })._resuming).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+
+        // Nothing but the `sync` request ever went out.
+        expect(sent.map((m) => m.type)).toEqual(["sync"]);
+        expect(provider.retrieveCalls).toEqual([]);
+        expect((el as unknown as { _resuming: boolean })._resuming).toBe(false);
+        expect((el as unknown as { _resumed: boolean })._resumed).toBe(false);
+        expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(true);
+        const timedOut = { message: "RemoteCoreProxy: the producer did not answer the sync request within syncTimeoutMs=30000ms" };
+        expect(el.error).toEqual(timedOut);
+        expect(errorEvents.filter((d) => d !== null)).toEqual([timedOut]);
+      } finally {
+        vi.useRealTimers();
       }
     });
 
@@ -3486,7 +3638,7 @@ describe("<stripe-checkout> Shell", () => {
     // Best-effort RPCs (reportConfirmation, cleanup cancelIntent, reset)
     // never report their rejection on `el.error` in either mode; their Core
     // publishes reach it once through the mirror (remote) or the Core's own
-    // dispatch (local). All remote runs use the real 0.10 proxy pair.
+    // dispatch (local). All remote runs use the real proxy pair.
 
     const STALE: StripeError = {
       code: "card_declined",
@@ -3792,12 +3944,74 @@ describe("<stripe-checkout> Shell", () => {
         const { client, server } = createMockTransportPair();
         const shellProxy = new RemoteShellProxy(core, server);
         try {
-          // The set goes out before the sync snapshot arrives.
+          // The set is issued before the sync snapshot arrives (the proxy
+          // sends it once the snapshot has been applied).
           el._connectRemote(client);
           await flushTransport(6);
 
           expect(el.error).toEqual(INPUT_REFUSED);
           expect(reportsSince(events, 0)).toEqual([STALE, INPUT_REFUSED]);
+        } finally {
+          shellProxy.dispose();
+        }
+      });
+
+      it("connect-time: a publish delivered synchronously while the proxy sends its held calls still counts (@wc-bindable/remote >= 0.11)", async () => {
+        // The proxy sends the calls it held for the `sync` response from
+        // inside that response's handler. On a transport that delivers
+        // synchronously the Core's publish for such a call arrives before the
+        // handler returns, so the snapshot window must close at the first held
+        // call, not when the handler returns — otherwise the publish is taken
+        // for the snapshot and the Shell reports the rejection a second time.
+        // Same test as s3-uploader's (the two Shells share the wrapper).
+        const published: StripeError = {
+          code: "amount_too_large",
+          type: "invalid_request_error",
+          message: "Amount must be no more than 99,999,999.",
+        };
+        const log: string[] = [];
+        let clientHandler: ((m: ServerMessage) => void) | null = null;
+        let serverHandler: ((m: ClientMessage) => void) | null = null;
+        const deliver = (m: ServerMessage): void => {
+          if (m.type !== "sync") {
+            log.push(m.type === "update" ? `recv:update:${m.name}` : `recv:${m.type}`);
+            clientHandler?.(m);
+            return;
+          }
+          log.push("sync:start");
+          clientHandler?.(m);
+          log.push("sync:end");
+        };
+        // Every frame is delivered synchronously, except the `sync` response:
+        // it arrives a microtask later, so the connect-time `setWithAck`s are
+        // still held by the proxy when it lands.
+        const client: ClientTransport = {
+          send: (m) => serverHandler?.(JSON.parse(JSON.stringify(m)) as ClientMessage),
+          onMessage: (h) => { clientHandler = h; },
+        };
+        const server: ServerTransport = {
+          send: (m) => {
+            const frame = JSON.parse(JSON.stringify(m)) as ServerMessage;
+            if (frame.type === "sync") queueMicrotask(() => deliver(frame));
+            else deliver(frame);
+          },
+          onMessage: (h) => { serverHandler = h; },
+        };
+        corePublishes(core, STALE);
+        refuseInput(core, "amountValue", () => corePublishes(core, published));
+        el = createEl({ mode: "payment", "amount-value": "100000000" });
+        const events = recordErrors(el);
+        const shellProxy = new RemoteShellProxy(core, server);
+        try {
+          el._connectRemote(client);
+          await flushTransport(6);
+
+          // `mode` is accepted (`return`); the `amountValue` set makes the Core
+          // publish, then throw — all before the `sync` handler returns.
+          expect(log).toEqual(["sync:start", "recv:return", "recv:update:error", "recv:throw", "sync:end"]);
+          expect(el.error).toEqual(published);
+          expect(reportsSince(events, 0)).toEqual([STALE, published]);
+          expect(hasLocalError()).toBe(false);
         } finally {
           shellProxy.dispose();
         }
@@ -3940,6 +4154,49 @@ describe("<stripe-checkout> Shell", () => {
           const refused = { message: 'Command "resumeIntent" is not declared in wcBindable.commands' };
           expect(reportsSince(events, mark)).toEqual([published, refused]);
           expect(el.error).toEqual(refused);
+          expect((el as unknown as { _resumed: boolean })._resumed).toBe(false);
+          expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(true);
+        } finally {
+          shellProxy.dispose();
+        }
+      });
+
+      it("a resume the producer declines at its maxPendingCalls limit does not borrow a decisive code published inside its window (@wc-bindable/remote >= 0.13)", async () => {
+        // `RemoteShellProxy` answers a call over `maxPendingCalls` (on by
+        // default since 0.13) with `WCB_REMOTE_SHELL_PENDING_LIMIT`, outside
+        // the reserved `WC_BINDABLE_` namespace, and never starts it. Here
+        // another call of this connection holds the shell's only slot and the
+        // Core publishes a decisive error meanwhile. Reading that publish as
+        // the resume's answer would consume the URL although the Core never
+        // ran the resume.
+        const published: StripeError = { code: "resource_missing", type: "invalid_request_error", message: "No such payment_intent: pi_other" };
+        core.registerIntentBuilder(() => new Promise(() => { /* never settles: holds the slot */ }));
+        const pair = createMockTransportPair();
+        const server: ServerTransport = {
+          send: (msg) => pair.server.send(msg),
+          onMessage: (handler) => pair.server.onMessage((msg) => {
+            if (msg.type === "cmd" && msg.name === "resumeIntent") {
+              handler({ type: "cmd", id: "held", name: "requestIntent", args: [{ mode: "payment", hint: {} }] });
+              corePublishes(core, published);
+            }
+            handler(msg);
+          }),
+        };
+        el = createEl({ mode: "payment" });
+        const events = recordErrors(el);
+        const shellProxy = new RemoteShellProxy(core, server, { maxPendingCalls: 1 });
+        try {
+          el._connectRemote(pair.client);
+          await flushTransport(4);
+          setUrlSearch(REDIRECT);
+          const mark = events.length;
+          await (el as unknown as { _resumeFromRedirect: () => Promise<void> })._resumeFromRedirect();
+          await flushTransport(2);
+
+          const declined = { message: "Too many calls are waiting for an answer (maxPendingCalls=1)" };
+          expect(provider.retrieveCalls).toEqual([]);
+          expect(reportsSince(events, mark)).toEqual([published, declined]);
+          expect(el.error).toEqual(declined);
           expect((el as unknown as { _resumed: boolean })._resumed).toBe(false);
           expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(true);
         } finally {
@@ -4218,7 +4475,7 @@ describe("<stripe-checkout> Shell", () => {
       // replaced the informative `transport_unavailable` on `el.error` with
       // "RemoteCoreProxy disposed". Same rule as s3-uploader's
       // `_connectionFailureSeq`. These tests run the Shell's real
-      // `_initRemote` against `BridgedWebSocket` and a real 0.10
+      // `_initRemote` against `BridgedWebSocket` and a real
       // `RemoteShellProxy`.
       const WS_URL = "ws://test.invalid/stripe";
       let origWs: typeof WebSocket;
@@ -4436,7 +4693,7 @@ describe("<stripe-checkout> Shell", () => {
     // with a raw TypeError and stay on processing / loading=true; a status
     // that is not a string went into the `stripe-checkout:unknown-status`
     // detail as-is (a CustomEvent on the element in local mode). Remote runs
-    // use the real 0.10 RemoteCoreProxy (built by `_connectRemote`) against a
+    // use the real RemoteCoreProxy (built by `_connectRemote`) against a
     // real RemoteShellProxy, recording every server→client frame and the
     // producer's warnings.
     type Kind = "local" | "remote";

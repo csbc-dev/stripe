@@ -16,13 +16,15 @@ import {
   STRIPE_TAXONOMY_TOKEN_RE,
   STRIPE_ERROR_CODE_RE,
   STRIPE_CLASS_NAME_RE,
-  MAX_ERROR_MESSAGE_LENGTH,
+  clampErrorMessage,
   compactStripeError,
 } from "../internal/errorTaxonomy.js";
 import { raiseError } from "../raiseError.js";
 import {
   createRemoteCoreProxy,
   WebSocketClientTransport,
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
   type RemoteCoreProxy,
   type ClientTransport,
 } from "@wc-bindable/remote";
@@ -81,12 +83,24 @@ export type StripeJsLoader = (publishableKey: string) => Promise<StripeJsLike>;
 /**
  * Per-connection state the Shell needs to tell the producer's `sync`
  * snapshot apart from live `update` frames. Written by the transport
- * wrapper `Stripe._observeSyncFrames`; read by the `bind()` mirror.
+ * wrapper `Stripe._observeSyncFrames`; read by the `bind()` mirror. (Same
+ * structure and names as s3-uploader's.)
  */
 interface RemoteSession {
-  /** True once the first `sync` response on this connection has been applied. */
+  /**
+   * True once the `sync` response on this connection has been applied —
+   * or, while it is still being handled, once the proxy has started to send
+   * the calls it held back until then (see `_observeSyncFrames`). An
+   * `update` that arrives before the response never reaches `bind()`
+   * (`@wc-bindable/remote` ≥ 0.12 drops it), so this is a second guard
+   * for that rule, kept for parity with s3-uploader.
+   */
   synced: boolean;
-  /** True only while the proxy dispatches the values of a `sync` response. */
+  /**
+   * True only while the proxy dispatches what a `sync` response delivers:
+   * the snapshot, then any `update` it held while applying it. Cleared
+   * before the first held call goes out.
+   */
   applyingSync: boolean;
 }
 
@@ -126,21 +140,39 @@ const PROTOCOL_CODE_PREFIX = "WC_BINDABLE_";
 const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
 
 /**
+ * The two codes `@wc-bindable/remote` uses, outside the reserved namespace,
+ * for a call it declined at a pending-call limit without starting it: the
+ * consumer's `maxPendingInvocations` (`WCB_REMOTE_PENDING_LIMIT`, the call is
+ * never sent) and the producer's `maxPendingCalls`
+ * (`WCB_REMOTE_SHELL_PENDING_LIMIT`, answered before the Core is touched).
+ * Both limits are on by default since remote 0.13 (1 024 each), and a
+ * server may set `maxPendingCalls` lower.
+ */
+const PENDING_LIMIT_CODES: ReadonlySet<string> = new Set([
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
+]);
+
+/**
  * `true` when a rejected RPC failed in the remote layer itself rather than
  * inside a Core command, so the Core never ran it and published nothing for
  * it: a consumer-side code (`WC_BINDABLE_TIMEOUT`, `_DISPOSED`,
- * `_TERMINAL_FAILURE`, `_INVALID_JSON_VALUE` for an argument refused before
- * sending, …) or a producer-side refusal made before the Core is touched
- * (`_UNDECLARED_COMMAND`, `_UNDECLARED_INPUT`, `_PROTOCOL_ERROR`, …).
+ * `_TERMINAL_FAILURE`, `_SYNC_TIMEOUT`, `_PROTOCOL_ERROR` for a refused
+ * `sync` or a malformed reply, `_INVALID_JSON_VALUE` for an argument refused
+ * before sending, …), a producer-side refusal made before the Core is
+ * touched (`_UNDECLARED_COMMAND`, `_UNDECLARED_INPUT`, `_PROTOCOL_ERROR`,
+ * …), or a call declined at a pending-call limit (`PENDING_LIMIT_CODES`).
  * `WC_BINDABLE_REMOTE_THROW` is the exception: the producer substitutes it
  * for a Core throw whose own code sits in the reserved namespace, so it can
- * be a Core failure. Same rule as s3-uploader's helper of the same name.
+ * be a Core failure. The Core's own codes are lower-case, so neither
+ * namespace can hide one. The `WC_BINDABLE_` rule is the same as
+ * s3-uploader's helper of the same name.
  */
 function isRemoteLayerFailure(error: unknown): boolean {
   const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === "string"
-    && code.startsWith(PROTOCOL_CODE_PREFIX)
-    && code !== REMOTE_THROW_CODE;
+  if (typeof code !== "string") return false;
+  if (PENDING_LIMIT_CODES.has(code)) return true;
+  return code.startsWith(PROTOCOL_CODE_PREFIX) && code !== REMOTE_THROW_CODE;
 }
 
 /**
@@ -202,7 +234,6 @@ export class Stripe extends HTMLElementCtor {
    * (`Stripe._STRIPE_TAXONOMY_TOKEN_RE.test(...)`) compiling unchanged
    * while the source of truth is shared.
    */
-  private static readonly _MAX_ERROR_MESSAGE_LENGTH: number = MAX_ERROR_MESSAGE_LENGTH;
   private static readonly _STRIPE_TAXONOMY_TOKEN_RE = STRIPE_TAXONOMY_TOKEN_RE;
   private static readonly _STRIPE_ERROR_CODE_RE = STRIPE_ERROR_CODE_RE;
   private static readonly _STRIPE_CLASS_NAME_RE = STRIPE_CLASS_NAME_RE;
@@ -474,13 +505,17 @@ export class Stripe extends HTMLElementCtor {
    *   a command; that is not a reported failure. Counting it made a resume
    *   that merely reached the Core read as "the Core answered" even when
    *   its provider call then failed transiently.
-   * - The `sync` snapshot, and any `update` that arrives before it. Both
-   *   describe Core state from BEFORE the producer processed anything this
-   *   connection sent (the producer answers `sync` first, in order), so an
-   *   error they carry is stale for every RPC of this connection —
-   *   including one issued before the snapshot arrived (the pre-sync
-   *   window, see `_observeSyncFrames`): the connect-time input
-   *   `setWithAck`s and the post-redirect resume.
+   * - The `sync` snapshot, and the `update`s the proxy delivers with it
+   *   (those it held while applying the snapshot). They describe Core state
+   *   from BEFORE the producer processed anything this connection sent: the
+   *   proxy sends no call until it has applied the snapshot. Yet an RPC can
+   *   take its window before the snapshot arrives — the connect-time input
+   *   `setWithAck`s and the post-redirect resume (the pre-sync window, see
+   *   `_observeSyncFrames`) — so an error they carry would look like that
+   *   RPC's publish.
+   * - An `update` that arrives before the `sync` response: equally stale,
+   *   and `@wc-bindable/remote` ≥ 0.12 drops it before it reaches `bind()`
+   *   (`RemoteSession.synced` guards it as well).
    *
    * Never reset: a reset could make a pre-reset publish look unseen to a
    * window taken before it. Windows are scoped to their `RemoteSession`
@@ -947,27 +982,46 @@ export class Stripe extends HTMLElementCtor {
   }
 
   /**
-   * Wrap a client transport so the Shell can see which frames are the
-   * producer's `sync` snapshot. The proxy dispatches a `sync` response's
-   * values synchronously inside the handler call, so flagging the session
-   * around that one call marks exactly those `bind()` deliveries.
+   * Wrap a client transport so the Shell can see which deliveries are the
+   * producer's `sync` snapshot. `@wc-bindable/remote` (≥ 0.13) handles a
+   * `sync` response synchronously inside the handler call, in this order:
+   * it dispatches the snapshot's values, then the `update`s that arrived
+   * while it did so, then sends the calls made before the response, which
+   * it has held back until now. Flagging the session from the start of that
+   * call until the first of those sends marks exactly the snapshot
+   * deliveries.
    *
    * Why the Shell needs to know: an `error` value carried by `sync` is the
    * Core's state from before the producer processed anything this
-   * connection sent. With the proxy's default (eager) pre-sync behavior a
-   * command issued right after `_connectRemote` — the 3DS resume is one —
-   * goes out BEFORE the snapshot arrives, yet the producer still answers
-   * `sync` first; under `preSyncBehavior: "queue"` the command is sent
-   * right after the snapshot is applied. Either way the moment a command's
-   * Core publishes can start is "after the snapshot", which is what
-   * `_countsAsCorePublish` encodes.
+   * connection sent. A command issued right after `_connectRemote` — the
+   * 3DS resume, the connect-time input `setWithAck`s — is made before the
+   * snapshot arrives and takes its error window (`_coreErrorWindow`) then,
+   * but goes out only after the snapshot has been applied (pre-sync calls
+   * are queued by default since 0.11 and always since 0.13). So the moment
+   * a command's Core publish can start is "after the snapshot", which is
+   * what `_countsAsCorePublish` encodes. The flag is dropped at the first
+   * held call, not when the handler returns: on a transport that delivers
+   * the producer's reply synchronously, that call's publish arrives before
+   * the handler returns, and it must count. (With the bundled
+   * `WebSocketClientTransport` every frame arrives in its own task, so the
+   * two are the same.) An `update` that arrives before the response is
+   * dropped by the proxy (since 0.12) and never reaches `bind()`. (Same
+   * wrapper as s3-uploader's.)
    *
    * Transparent otherwise: `send` / `onClose` / `dispose` delegate as
    * method calls (so `this` binding inside the transport is preserved).
    */
   private _observeSyncFrames(transport: ClientTransport, session: RemoteSession): ClientTransport {
     const observed: ClientTransport = {
-      send: (message) => transport.send(message),
+      send: (message) => {
+        // A send while a `sync` response is being handled is the first call
+        // the proxy held for it: the snapshot has been dispatched.
+        if (session.applyingSync) {
+          session.applyingSync = false;
+          session.synced = true;
+        }
+        transport.send(message);
+      },
       onMessage: (handler) => transport.onMessage((message) => {
         if (message.type !== "sync") {
           handler(message);
@@ -1108,7 +1162,7 @@ export class Stripe extends HTMLElementCtor {
       this._remoteValues[name] = value;
       if (name === "error" && value) {
         // Count a Core publish (see `_remoteErrorSeq` for what is left
-        // out: `null`, the `sync` snapshot, frames before it).
+        // out: `null`, the `sync` snapshot and the updates delivered with it).
         if (this._countsAsCorePublish(session)) {
           this._remoteErrorSeq++;
           this._lastPublishedRemoteError = value as StripeError;
@@ -1168,9 +1222,10 @@ export class Stripe extends HTMLElementCtor {
    * `RemoteShellProxy` forwards that `update` ahead of the `throw` on the
    * FIFO channel — so the `bind()` mirror has already dispatched it,
    * `declineCode` / `type` included, by the time the rejection arrives.
-   * The rejection itself carries `name` / `message` / `stack` and (since
+   * The rejection itself carries `name` / `message` and (since
    * @wc-bindable/remote 0.10) the producer's string `code`, never
-   * `declineCode` / `type`. Hence the rules, in this order:
+   * `declineCode` / `type` (nor, since 0.11, `stack` unless the server
+   * opted into `includeStack`). Hence the rules, in this order:
    * - the WebSocket failure handler reported a drop after THIS RPC was sent
    *   (`_connectionFailureReportedSince`) → stay silent. The rejection
    *   (`WC_BINDABLE_DISPOSED` from `_disposeRemote`) is that drop's
@@ -1220,8 +1275,8 @@ export class Stripe extends HTMLElementCtor {
       // `el.error.code`: since @wc-bindable/remote 0.10 a rejection
       // carries the producer's `code`, and the codes the remote layer
       // synthesizes (`WC_BINDABLE_TIMEOUT`, `WC_BINDABLE_INVALID_JSON_VALUE`,
-      // `WC_BINDABLE_REMOTE_THROW`, …) are upper-case, which the
-      // lower-case-only `STRIPE_ERROR_CODE_RE` rejects. The Core's own
+      // `WC_BINDABLE_REMOTE_THROW`, `WCB_REMOTE_PENDING_LIMIT`, …) are
+      // upper-case, which the lower-case-only `STRIPE_ERROR_CODE_RE` rejects. The Core's own
       // codes (`resume_client_secret_mismatch`, `card_declined`, …) pass.
       const rawDeclineCode = typeof rec.declineCode === "string"
         ? rec.declineCode
@@ -1242,8 +1297,8 @@ export class Stripe extends HTMLElementCtor {
         // Deliberately NOT collapsing non-Stripe-shaped messages to
         // "Payment failed." here: this path also receives proxy-serialized
         // Core throws (which drop `type` / `declineCode` over the wire,
-        // leaving `name` / `message` / `stack` / `code`) and
-        // transport-layer diagnostics
+        // leaving `name` / `message` / `code`; `stack` only from a server
+        // that opted into `includeStack`) and transport-layer diagnostics
         // (`synthetic transport send failure`, `WebSocket connection
         // lost: <safeUrl>`). Collapsing those would hide the operator-
         // facing diagnostic and contradict pinned behavior — see
@@ -1252,17 +1307,10 @@ export class Stripe extends HTMLElementCtor {
         // the Shell only adds defense-in-depth on `code` / `declineCode`
         // / `type` (whose presence alone could mislead UIs) but trusts
         // `message` here.
-        message: rawMessage.length > Stripe._MAX_ERROR_MESSAGE_LENGTH
-          ? rawMessage.slice(0, Stripe._MAX_ERROR_MESSAGE_LENGTH - 1) + "…"
-          : rawMessage,
+        message: clampErrorMessage(rawMessage),
       }));
     } else {
-      const raw = String(e);
-      this._setErrorState({
-        message: raw.length > Stripe._MAX_ERROR_MESSAGE_LENGTH
-          ? raw.slice(0, Stripe._MAX_ERROR_MESSAGE_LENGTH - 1) + "…"
-          : raw,
-      });
+      this._setErrorState({ message: clampErrorMessage(String(e)) });
     }
   }
 
@@ -2478,7 +2526,7 @@ export class Stripe extends HTMLElementCtor {
       // RemoteShellProxy frame echoing the report and surface the same
       // raw string on Core's `_error` until `_sanitizeError` re-runs.
       // `_sanitizeStripeJsError` length-caps the message under
-      // `_MAX_ERROR_MESSAGE_LENGTH` and shape-normalizes the rest —
+      // `MAX_ERROR_MESSAGE_LENGTH` and shape-normalizes the rest —
       // mirroring the policy used on the `result.error` branch below.
       const rawThrowError = (e && typeof e === "object")
         ? this._sanitizeStripeJsError(e as Record<string, unknown>)
@@ -2644,16 +2692,19 @@ export class Stripe extends HTMLElementCtor {
    * but a bundler's global error handler / extension proxy could theoretically
    * splice large strings into the object before we reach it. The cap matches
    * Core's `_sanitizeError` bound so DOM sinks see a consistent upper bound
-   * regardless of which side produced the error.
+   * regardless of which side produced the error. `clampErrorMessage` also
+   * keeps it well-formed: the message is the `error` of a `reportConfirmation`
+   * that crosses the wire, and since @wc-bindable/remote 0.13 a string with
+   * an unpaired surrogate — which a plain `slice` leaves when it cuts an
+   * emoji in half — makes the consumer reject the whole report before
+   * sending it, so the Core would never record the decline.
    *
    * If this function is ever reused for non-Stripe.js inputs, DO NOT keep this
    * policy: align with Core's stricter allowlist-gated message forwarding.
    */
   private _sanitizeStripeJsError(err: Record<string, unknown>): StripeError {
     const rawMessage = typeof err.message === "string" ? err.message : "Payment failed.";
-    const message = rawMessage.length > Stripe._MAX_ERROR_MESSAGE_LENGTH
-      ? rawMessage.slice(0, Stripe._MAX_ERROR_MESSAGE_LENGTH - 1) + "…"
-      : rawMessage;
+    const message = clampErrorMessage(rawMessage);
     // Taxonomy-gate `code` / `declineCode` / `type` even on this
     // Stripe.js-trusted path. The reasoning is the same as the
     // Core-side `_sanitizeError`: the Stripe.js result reaches this
@@ -2934,8 +2985,10 @@ export class Stripe extends HTMLElementCtor {
     // only Core publishes this resume consults are the ones made AFTER it
     // was sent on this connection. The initial `sync` snapshot — even when
     // this resume was issued before it arrived, which is the normal case
-    // on a post-redirect page load — and an error that was already on the
-    // session never count (see `_remoteErrorSeq`). Counting them made a
+    // on a post-redirect page load (the proxy holds the call until the
+    // snapshot has been applied, but this window is taken now) — and an
+    // error that was already on the session never count (see
+    // `_remoteErrorSeq`). Counting them made a
     // resume that started right after connect read as "the Core answered"
     // whenever the snapshot carried an old error. In local mode the window
     // has no session and never matches a publish.
@@ -2954,9 +3007,10 @@ export class Stripe extends HTMLElementCtor {
       // error the Core published for this call (its `error` update
       // precedes the `throw` on the FIFO channel, and an older producer
       // forwards no `code` on the throw). Remote-layer codes
-      // (`WC_BINDABLE_*`) are upper-case and never match, so a failure
-      // that never reached the Core classifies as transient; so does a
-      // Core failure whose sanitized error has no `code`, in both modes.
+      // (`WC_BINDABLE_*`, `WCB_REMOTE_*`) are upper-case and never match,
+      // so a failure that never reached the Core classifies as transient;
+      // so does a Core failure whose sanitized error has no `code`, in both
+      // modes.
       // The backstop is the same `_coreNotificationOf` that decides who
       // reports the failure on `el.error`, so a remote-layer rejection
       // never borrows a code another call published inside its window.
@@ -3008,8 +3062,9 @@ export class Stripe extends HTMLElementCtor {
    * sanitizer lets through matches — the two Core-internal denial codes
    * included — so a future Stripe-side decisive code needs no new entry.
    * Remote-layer codes (`WC_BINDABLE_TIMEOUT`, `_DISPOSED`,
-   * `_REMOTE_THROW`, `_INVALID_JSON_VALUE`, …) are upper-case and never
-   * match.
+   * `_REMOTE_THROW`, `_INVALID_JSON_VALUE`, `_SYNC_TIMEOUT`, …, and the
+   * pending-limit codes `WCB_REMOTE_PENDING_LIMIT` /
+   * `WCB_REMOTE_SHELL_PENDING_LIMIT`) are upper-case and never match.
    */
   private static _isDecisiveResumeCode(code: unknown): boolean {
     return typeof code === "string" && Stripe._STRIPE_ERROR_CODE_RE.test(code);
