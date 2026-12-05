@@ -165,7 +165,7 @@ const PENDING_LIMIT_CODES: ReadonlySet<string> = new Set([
  * `WC_BINDABLE_REMOTE_THROW` is the exception: the producer substitutes it
  * for a Core throw whose own code sits in the reserved namespace, so it can
  * be a Core failure. The Core's own codes are lower-case, so neither
- * namespace can hide one. The `WC_BINDABLE_` rule is the same as
+ * namespace can hide one. Same rule, pending-limit codes included, as
  * s3-uploader's helper of the same name.
  */
 function isRemoteLayerFailure(error: unknown): boolean {
