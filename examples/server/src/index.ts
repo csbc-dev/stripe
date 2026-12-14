@@ -5,14 +5,19 @@ import { WebSocketServer } from "ws";
 import { RemoteShellProxy, WebSocketServerTransport } from "@wc-bindable/remote";
 import type { WebSocketLike } from "@wc-bindable/remote";
 import type { StripeCore } from "@csbc-dev/stripe/server";
-import { createProviderFactory, createCore } from "./makeCore.js";
+import { createProviderFactory, createCore, createWebhookCore } from "./makeCore.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 
 const factory = await createProviderFactory();
 
-// Every live Core, so the webhook endpoint can fan a verified event out to
-// each session. Example-grade only — see the webhook note below.
+// The Core that receives webhooks. It lives as long as the process and holds the
+// fulfillment handlers: the customer may close the tab right after paying, and
+// then no per-connection Core is left to run them (SPEC §6.2).
+const webhookCore = createWebhookCore(factory);
+
+// Every live per-connection Core, so a verified event can also move the status
+// of the checkout it belongs to. Display only.
 const liveCores = new Set<StripeCore>();
 
 // Example-grade upper bound on the buffered webhook body. Real Stripe events
@@ -71,25 +76,26 @@ function handleWebhook(req: IncomingMessage, res: ServerResponse): void {
       return;
     }
 
-    // Fan out to every live Core. Each Core dedups by `event.id` and only the
-    // one whose active intent matches reacts. Production multi-tenant servers
-    // MUST instead route to the owning session by intentId and add durable,
-    // DB-backed idempotency (see ../../README.md and ../../SPEC.md §6.2 / §9).
-    let signatureError = false;
-    let serverError = false;
-    for (const core of liveCores) {
-      try {
-        await core.handleWebhook(raw, sig);
-      } catch (err) {
-        const e = err as { type?: string; message?: string };
-        if (e?.type === "StripeSignatureVerificationError") {
-          signatureError = true;
-        } else {
-          // A fatal webhook handler throw (default fatal:true), or a
-          // `[@csbc-dev/stripe]` config / provider error: a failure on our side.
-          serverError = true;
-          console.error("[webhook] error:", e?.message ?? err);
-        }
+    // Verify and fulfill first; this outcome alone decides the response.
+    let status = 200;
+    try {
+      await webhookCore.handleWebhook(raw, sig);
+    } catch (err) {
+      const e = err as { type?: string; message?: string };
+      // A bad signature is a 400. Anything else (a fatal handler threw, or a
+      // `[@csbc-dev/stripe]` config / provider error) is a failure on our side.
+      status = e?.type === "StripeSignatureVerificationError" ? 400 : 500;
+      if (status === 500) console.error("[webhook] error:", e?.message ?? err);
+    }
+    // Then show it: only the Core whose active intent matches reacts, and none
+    // has a handler. A failure here must not make Stripe retry a handled event.
+    // Example-grade: a production server routes by intent id to the owning
+    // session, which may be connected to another process.
+    if (status === 200) {
+      for (const core of liveCores) {
+        core.handleWebhook(raw, sig).catch((err: unknown) => {
+          console.warn("[webhook] display update failed:", (err as Error)?.message ?? err);
+        });
       }
     }
     // Stripe retries every non-2xx response (4xx included) for up to 3 days in
@@ -97,7 +103,7 @@ function handleWebhook(req: IncomingMessage, res: ServerResponse): void {
     // (https://docs.stripe.com/webhooks#automatic-retries). 400 = not a valid
     // Stripe delivery (bad signature); 500 = our failure, fixed by a retry;
     // 200 = acked. See ../../SPEC.md §6.2.
-    res.writeHead(signatureError ? 400 : serverError ? 500 : 200);
+    res.writeHead(status);
     res.end();
   });
 }

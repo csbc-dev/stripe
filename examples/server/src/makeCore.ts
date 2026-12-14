@@ -2,6 +2,7 @@ import { StripeCore, StripeSdkProvider } from "@csbc-dev/stripe/server";
 import type {
   IStripeProvider,
   IntentBuilder,
+  ServerErrorDetail,
   StripeNodeLike,
   UserContext,
 } from "@csbc-dev/stripe/server";
@@ -124,6 +125,19 @@ export function createCore(factory: ProviderFactory, sessionId: string): StripeC
   });
 
   core.registerIntentBuilder(intentBuilder);
+  logServerErrors(core);
+
+  return core;
+}
+
+/**
+ * Build the process-wide Core behind `POST /webhooks/stripe`. No browser is
+ * attached to it and it creates no intents, so one is enough; it only verifies
+ * events and runs the app's handlers. Fulfillment belongs here, not on the
+ * per-connection Cores, which are gone once the customer closes the tab.
+ */
+export function createWebhookCore(factory: ProviderFactory): StripeCore {
+  const core = new StripeCore(factory.makeProvider("webhook"), { webhookSecret: factory.webhookSecret });
 
   core.registerWebhookHandler("payment_intent.succeeded", (event) => {
     const obj = event.data.object as { id?: string };
@@ -132,4 +146,12 @@ export function createCore(factory: ProviderFactory, sessionId: string): StripeC
   });
 
   return core;
+}
+
+/** The browser only sees "Payment failed."; this is where the real reason goes. */
+function logServerErrors(core: StripeCore): void {
+  core.addEventListener("stripe-checkout:server-error", (e) => {
+    const { operation, error } = (e as CustomEvent<ServerErrorDetail>).detail;
+    console.error(`[stripe-core] ${operation} failed:`, error);
+  });
 }

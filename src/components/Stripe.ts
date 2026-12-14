@@ -16,6 +16,7 @@ import {
   STRIPE_TAXONOMY_TOKEN_RE,
   STRIPE_ERROR_CODE_RE,
   STRIPE_CLASS_NAME_RE,
+  STRIPE_TRANSIENT_CODES,
   clampErrorMessage,
   compactStripeError,
 } from "../internal/errorTaxonomy.js";
@@ -70,7 +71,7 @@ export interface StripePaymentElementLike {
   mount(target: HTMLElement | string): void;
   unmount(): void;
   destroy(): void;
-  on(event: "ready" | "change", cb: (ev: Record<string, unknown>) => void): void;
+  on(event: "ready" | "change" | "loaderror", cb: (ev: Record<string, unknown>) => void): void;
 }
 
 /**
@@ -119,6 +120,97 @@ interface CoreErrorWindow {
    * Same field as s3-uploader's `ErrorWindow.connectionFailures`.
    */
   readonly connectionFailures: number;
+}
+
+/**
+ * The payment this element has sent to Stripe: an intent that confirm was
+ * called for, or one resumed after the 3DS redirect. Holds the `clientSecret`
+ * so the element can resume it on another connection (SPEC §5.4); kept in a
+ * `#private` field only.
+ */
+interface SentPayment {
+  readonly intentId: string;
+  readonly clientSecret: string;
+  readonly mode: StripeMode;
+  /**
+   * What is known about it:
+   * - `open`: it may still charge, or may have. Not known, or in progress at
+   *   Stripe; the app sees `processing` for both and cannot tell them apart.
+   * - `action`: it waits for the customer (a 3DS challenge, a voucher).
+   * - `paid`.
+   */
+  outcome: "open" | "action" | "paid";
+  /** The element shows this payment right now, on this connection. */
+  shown: boolean;
+  /** The `_prepareGeneration` that deals with it; an event of an earlier one does not count. */
+  generation: number;
+  /** The confirm call of this page has not settled: its answer is still to come. */
+  running: boolean;
+  /** `reset()` / `abort()` came since: do not wait for that answer, cancel. */
+  discarded: boolean;
+  /** Read from the redirect URL; the Core has not confirmed yet that it is the customer's. */
+  fromUrl: boolean;
+  /** What was last asked of it, for when the answer of confirm arrives after all. */
+  then: Settlement;
+}
+
+/**
+ * What to do with a sent payment besides showing how it ended:
+ * - `show`: nothing, a failure included (the 3DS return);
+ * - `prepare`: if it failed, cancel it and show a new form;
+ * - `abort`: cancel it, whatever its state.
+ */
+type Settlement = "show" | "prepare" | "abort";
+
+/** Where an RPC of one prepare goes, even after the element has moved on to another connection. */
+interface CoreLink {
+  readonly proxy: RemoteCoreProxy | null;
+  readonly core: StripeCore | null;
+}
+
+/**
+ * Deadline of every RPC that waits for Stripe (`requestIntent`,
+ * `reportConfirmation`, `cancelIntent`, `resumeIntent`). Without one, a server
+ * that stopped answering left `prepare()`, `submit()`, `abort()` and the
+ * disconnect cleanup waiting forever, and the old WebSocket open (SPEC §8).
+ */
+const CORE_RPC_TIMEOUT_MS = 60_000;
+const TIMEOUT_CODE = "WC_BINDABLE_TIMEOUT";
+
+/**
+ * The intent inside a Stripe.js error that only says "this intent is past
+ * that step": confirming a payment that already went through answers with
+ * `payment_intent_unexpected_state` and the intent itself. That is the result
+ * of the payment, not a failure of it. `undefined` for any other error.
+ */
+function settledIntentOf(error: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (error.code !== "payment_intent_unexpected_state" && error.code !== "setup_intent_unexpected_state") return undefined;
+  const intent = error.payment_intent ?? error.setup_intent;
+  if (!intent || typeof intent !== "object") return undefined;
+  const status = (intent as Record<string, unknown>).status;
+  return status === "succeeded" || status === "requires_capture" || status === "processing"
+    ? intent as Record<string, unknown>
+    : undefined;
+}
+
+/**
+ * Whether an error of the confirm call is Stripe's definite "no": the card was
+ * declined, or the request was refused, so nothing was charged. Everything else
+ * (a connection error, a 5xx, a lock held by another request for the same
+ * intent, an exception of unknown origin) only says that no answer arrived.
+ *
+ * `retry`: the answer to an earlier confirm of the same intent was lost. An
+ * incomplete form or a refused request then speaks for this attempt only; what
+ * settles both is the state of the intent itself.
+ */
+function isRefusal(error: unknown, retry: boolean): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as Record<string, unknown>;
+  const intent = (e.payment_intent ?? e.setup_intent) as { status?: unknown } | null | undefined;
+  if (intent?.status === "requires_payment_method" || intent?.status === "canceled") return true;
+  if (retry || e.code === "payment_intent_unexpected_state" || e.code === "setup_intent_unexpected_state") return false;
+  if (typeof e.code === "string" && STRIPE_TRANSIENT_CODES.has(e.code)) return false;
+  return e.type === "card_error" || e.type === "validation_error" || e.type === "invalid_request_error";
 }
 
 /** The Core inputs the Shell forwards (`wcBindable.inputs`). */
@@ -568,14 +660,50 @@ export class Stripe extends HTMLElementCtor {
   private _elements: StripeElementsLike | null = null;
   private _paymentElement: StripePaymentElementLike | null = null;
   /**
-   * The clientSecret for the active intent. Stored on the Shell instance
-   * only — never surfaced through `this.clientSecret`, never reflected to an
-   * attribute, never included in any dispatched CustomEvent detail. The
-   * only sinks are: `stripe.elements({ clientSecret })` at mount time and
-   * `stripe.retrievePaymentIntent(clientSecret)` after the 3DS redirect
-   * return (SPEC §5.2 non-exposure invariant).
+   * The clientSecret for the active intent. A `#private` field: no property,
+   * attribute or CustomEvent detail carries it, and page script cannot read it
+   * off the element. The only sinks are `stripe.elements({ clientSecret })` at
+   * mount time, the confirm call, and the `resumeIntent` RPC (SPEC §5.2
+   * non-exposure invariant).
    */
-  private _clientSecret: string = "";
+  #clientSecret: string = "";
+  /**
+   * The payment this element has sent to Stripe, from the moment confirm is
+   * called. While it is set the element creates no other intent: `prepare()`
+   * and auto-prepare first ask the Core how it ended. The charge may have gone
+   * through while the WebSocket was down or the answer was lost, and a fresh
+   * form would let the customer pay twice.
+   *
+   * It is forgotten in three cases only:
+   * - Stripe refused it for certain (`isRefusal`);
+   * - its cancel succeeded, or Stripe has no such intent;
+   * - `reset()`, once the app has been shown that it is `paid` or waits for the
+   *   customer. An `open` one stays: the app cannot know what it discards.
+   * No event forgets it. Events arrive late, and cross a `reset()` on the wire.
+   */
+  #payment: SentPayment | null = null;
+  /**
+   * Id of the last intent that confirm was called for, or that was resumed,
+   * unless Stripe refused it. Such an intent is the customer's payment, not an
+   * orphan: removing the element must not cancel it. Stripe would accept the
+   * cancel for an authorized manual capture and for a voucher waiting to be paid.
+   */
+  private _sentIntentId: string | null = null;
+  /**
+   * The work on `#payment`, or of `abort()`, that is under way. There is one at
+   * a time: two resumes at once would supersede each other on the Core.
+   * `prepare()` and `submit()` wait for it.
+   */
+  private _recovery: { readonly then: Settlement; readonly work: Promise<void> } | null = null;
+  /**
+   * The failure events held back by `_holdFailures` while an old confirmation
+   * is settled or cancelled; `null` otherwise. "That confirm never happened" is an answer
+   * the element acts on (it prepares again), not a failed payment to tell the
+   * customer about. A supersede drops it: the next attempt reports its own.
+   */
+  private _heldFailures: Set<"status" | "error"> | null = null;
+  /** Callbacks that stop the waits of a superseded prepare (`_untilSuperseded`). */
+  private _supersedeWaiters: Set<() => void> = new Set();
   /** Appearance API payload (SetonProperty only; no attribute mirror). */
   private _appearance: Record<string, unknown> | undefined = undefined;
   /** Slot host element the payment Element mounts into. */
@@ -622,9 +750,13 @@ export class Stripe extends HTMLElementCtor {
    */
   private _supersedeIsUserAbort: boolean = false;
   /**
-   * Set true while `_resumeFromRedirect` is running. Prevents the auto-
-   * prepare path from racing against resume and creating a second intent
-   * alongside the one Stripe already charged on the prior page load.
+   * Count of the user-abort bumps. `submit()` compares it across its waits: a
+   * key change right after a `reset()` overwrites `_supersedeIsUserAbort`.
+   */
+  private _userAborts: number = 0;
+  /**
+   * Set true while the Core is being asked about `#payment`
+   * (`_showConfirmation`), the 3DS return included.
    */
   private _resuming: boolean = false;
   /**
@@ -677,6 +809,43 @@ export class Stripe extends HTMLElementCtor {
    * the warning again if the dangerous value is still set.
    */
   private _warnedDangerousReturnUrl: boolean = false;
+
+  constructor() {
+    super();
+    // Both modes dispatch the Core's transitions on this element (local mode
+    // directly, remote mode through `bind()`), so one listener sees them all.
+    // Registered first, so it can hold an event back from every other listener.
+    const hold = (kind: "status" | "error", e: Event): void => {
+      if (!this._heldFailures) return;
+      this._heldFailures.add(kind);
+      e.stopImmediatePropagation();
+    };
+    this.addEventListener("stripe-checkout:status-changed", (e) => {
+      if (e.target !== this) return;
+      const status = (e as CustomEvent).detail as StripeStatus;
+      const payment = this.#payment?.generation === this._prepareGeneration ? this.#payment : null;
+      if (payment && payment.outcome !== "paid") {
+        // Failed after all: there is nothing left to keep on display, so the
+        // next `prepare()` may settle it and start over.
+        if (status === "failed") payment.shown = false;
+        if (status === "succeeded") payment.shown = true;
+        this._noteOutcome(payment, status);
+      }
+      if (status === "failed") hold("status", e);
+      if (status === "succeeded") {
+        // A Shell-side error of an earlier attempt must not stand next to a
+        // success the webhook reported.
+        this._clearErrorState();
+      }
+    });
+    this.addEventListener("stripe-checkout:error", (e) => {
+      if (e.target === this && (e as CustomEvent).detail) hold("error", e);
+    });
+  }
+
+  private get _hasCore(): boolean {
+    return this._core !== null || this._isRemote;
+  }
 
   private get _isRemote(): boolean {
     return this._proxy !== null;
@@ -747,12 +916,19 @@ export class Stripe extends HTMLElementCtor {
       // taken. The event subscribers get is the one below, which names the
       // cause and the URL (s3-uploader's rule).
       this._connectionFailureSeq++;
+      // Let go of the connection before telling anyone. The documented reaction
+      // is to re-mount the element, and a listener may do that right here: the
+      // connection it opens must not be the one disposed below.
+      const values = this._remoteValues;
+      this._disposeRemote();
+      if (this.#payment) this.#payment.shown = false;
       this._setErrorState({
         code: "transport_unavailable",
         message: `WebSocket connection ${opened ? "lost" : "failed"}: ${safeUrl}`,
       });
-      this._resetRemoteBusyState();
-      this._disposeRemote();
+      // Once a listener has re-mounted the element, the new connection speaks
+      // for it, and these would overwrite what it says.
+      this._announceDisconnected(values, () => this._ws === null);
     };
     // Registered before `WebSocketClientTransport` / the proxy attach their
     // own close / error listeners below, so `onFail` runs first on a drop:
@@ -821,35 +997,23 @@ export class Stripe extends HTMLElementCtor {
    * 3) asynchronously wait any in-flight prepare, then issue reset,
    *    unbind, dispose, close.
    *
-   * Known trade-off: if disconnect happens while requestIntent is in
-   * flight and the intent is created before reset lands, the intent may
-   * survive as `requires_payment_method` until Stripe natural expiry.
-   * This has no financial impact because nothing was confirmed. Apps that
-   * require deterministic cancel should prefer `await el.abort()` before
-   * removing the element.
+   * An intent created by a requestIntent that was still in flight is
+   * cancelled by the superseded prepare itself, on this connection, before
+   * the reset below goes out. If that RPC never answers, the intent may
+   * survive as `requires_payment_method` until Stripe natural expiry. This has
+   * no financial impact because nothing was confirmed.
+   *
+   * `orphanIdAtEntry` is the intent to cancel: one whose confirmation has not
+   * started (`_sentIntentId`), or `undefined`.
    */
-  private _disposeRemoteWithBestEffortReset(): void {
+  private _disposeRemoteWithBestEffortReset(
+    preparePromise: Promise<void> | null = this._preparePromise,
+    orphanIdAtEntry: string | undefined = this._orphanIntentId(),
+  ): void {
     const unbind = this._unbind;
     const proxy = this._proxy;
     const ws = this._ws;
     const wsListenerAbort = this._wsListenerAbort;
-    const preparePromise = this._preparePromise;
-    // Prefer the locally-captured `_preparedIntentId` over the wire-synced
-    // `_remoteValues.intentId`. In remote mode, the `intentId-changed`
-    // publish lands on the client AFTER the `requestIntent` cmd return
-    // resolved — so a `prepare()` that just finished its requestIntent
-    // but whose property-update frame is still in-flight at the moment
-    // `disconnectedCallback` fires would have `_preparedIntentId="pi_X"`
-    // while `_remoteValues.intentId === null`. Without this fallback, the
-    // orphan PaymentIntent stays alive at Stripe until natural expiry —
-    // exactly the leak this cleanup is built to prevent. `submit()` /
-    // `abort()` already use the same `_preparedIntentId ?? this.intentId`
-    // discipline; mirror it here. (`_preparedIntentId` is null in pure-
-    // remote mode if prepare never resolved, but in that case the
-    // `_remoteValues.intentId` slot is null too — both branches converge
-    // on `undefined` and the cleanup is a no-op, which is correct.)
-    const orphanIdAtEntry = this._preparedIntentId
-      ?? (typeof this._remoteValues.intentId === "string" ? this._remoteValues.intentId : undefined);
 
     // Detach local state immediately so a rapid re-connect can establish
     // a fresh remote session without waiting on network teardown.
@@ -895,7 +1059,7 @@ export class Stripe extends HTMLElementCtor {
       // Best-effort orphan cleanup for the disconnect path where an
       // already-known intent id exists at teardown entry.
       if (orphanIdAtEntry && proxy) {
-        await proxy.invokeWithOptions("cancelIntent", [orphanIdAtEntry], { timeoutMs: 0 })
+        await proxy.invokeWithOptions("cancelIntent", [orphanIdAtEntry], { timeoutMs: CORE_RPC_TIMEOUT_MS })
           .catch((e: unknown) => { reportFailure("cancelIntent", e); });
       }
 
@@ -912,33 +1076,34 @@ export class Stripe extends HTMLElementCtor {
     })();
   }
 
-  private _resetRemoteBusyState(): void {
-    if (this._remoteValues.loading) {
-      this._remoteValues.loading = false;
-      this.dispatchEvent(new CustomEvent("stripe-checkout:loading-changed", { detail: false, bubbles: true }));
-    }
-    if (this._remoteValues.status && this._remoteValues.status !== "idle") {
-      this._remoteValues.status = "idle";
-      this.dispatchEvent(new CustomEvent("stripe-checkout:status-changed", { detail: "idle", bubbles: true }));
-    }
-    // Also transition the card / amount / intent surface to null and
-    // notify subscribers. The getters already report null once
-    // `_disposeRemote` empties `_remoteValues`, but UIs wired on
-    // `-changed` events need an explicit null dispatch — otherwise
-    // "last card" / "last total" stays painted after disconnect and
-    // can be confused for a current charge.
-    if (this._remoteValues.intentId != null) {
-      this._remoteValues.intentId = null;
-      this.dispatchEvent(new CustomEvent("stripe-checkout:intentId-changed", { detail: null, bubbles: true }));
-    }
-    if (this._remoteValues.amount != null) {
-      this._remoteValues.amount = null;
-      this.dispatchEvent(new CustomEvent("stripe-checkout:amount-changed", { detail: null, bubbles: true }));
-    }
-    if (this._remoteValues.paymentMethod != null) {
-      this._remoteValues.paymentMethod = null;
-      this.dispatchEvent(new CustomEvent("stripe-checkout:paymentMethod-changed", { detail: null, bubbles: true }));
-    }
+  /**
+   * The intent this element created and may cancel on its own when it goes
+   * away: the prepared one, unless it was sent to Stripe (`_sentIntentId`).
+   * Never `this.intentId`: that is whatever the Core last had active, which
+   * can be a paid intent. A prepare still in flight cancels its own.
+   */
+  private _orphanIntentId(): string | undefined {
+    const id = this._preparedIntentId;
+    return id !== null && id !== this._sentIntentId ? id : undefined;
+  }
+
+  /**
+   * Announce that what a lost connection reported (`values`) is gone, for as
+   * long as `stillDisconnected`. The getters answer `idle` / `null` already;
+   * UIs wired on `-changed` events need the explicit dispatch, otherwise
+   * "last card" / "last total" stays painted and can be confused for a
+   * current charge.
+   */
+  private _announceDisconnected(values: Record<string, unknown>, stillDisconnected: () => boolean): void {
+    const announce = (event: string, detail: unknown): void => {
+      if (!stillDisconnected()) return;
+      this.dispatchEvent(new CustomEvent(`stripe-checkout:${event}`, { detail, bubbles: true }));
+    };
+    if (values.loading) announce("loading-changed", false);
+    if (values.status && values.status !== "idle") announce("status-changed", "idle");
+    if (values.intentId != null) announce("intentId-changed", null);
+    if (values.amount != null) announce("amount-changed", null);
+    if (values.paymentMethod != null) announce("paymentMethod-changed", null);
   }
 
   private _setErrorState(err: StripeError): void {
@@ -1160,6 +1325,11 @@ export class Stripe extends HTMLElementCtor {
       // events and the error count all stop at the same boundary.
       if (session !== this._remoteSession) return;
       this._remoteValues[name] = value;
+      // A declined card is reported here first (`_submitImpl`), then recorded by
+      // the Core, whose `error` update says the same thing again. It takes over
+      // as the authoritative value but is not a second failure.
+      const echo = name === "error" && !!value && this._hasLocalError && this._errorState !== null
+        && this._errorShapeEquals(this._errorState, value as StripeError);
       if (name === "error" && value) {
         // Count a Core publish (see `_remoteErrorSeq` for what is left
         // out: `null`, the `sync` snapshot and the updates delivered with it).
@@ -1175,6 +1345,7 @@ export class Stripe extends HTMLElementCtor {
         this._hasLocalError = false;
         this._errorState = null;
       }
+      if (echo) return;
       const prop = Stripe.wcBindable.properties.find(p => p.name === name);
       if (prop) {
         this.dispatchEvent(new CustomEvent(prop.event, { detail: value, bubbles: true }));
@@ -1415,8 +1586,10 @@ export class Stripe extends HTMLElementCtor {
   get amountValue(): number | null {
     const v = this.getAttribute("amount-value");
     if (v == null) return null;
+    // A negative value is "not set", like one that does not parse: that is
+    // what the input-warning says, and a hint must not block the payment.
     const n = Number(v);
-    return Number.isFinite(n) ? n : null;
+    return Number.isFinite(n) && n >= 0 ? n : null;
   }
   set amountValue(value: number | null) {
     if (value == null) {
@@ -1829,7 +2002,7 @@ export class Stripe extends HTMLElementCtor {
   private async _requestIntent(hint: IntentRequestHint): Promise<IntentCreationResult> {
     const request = { mode: this.mode, hint };
     if (this._isRemote) {
-      return await this._proxy!.invokeWithOptions("requestIntent", [request], { timeoutMs: 0 }) as IntentCreationResult;
+      return await this._proxy!.invokeWithOptions("requestIntent", [request], { timeoutMs: CORE_RPC_TIMEOUT_MS }) as IntentCreationResult;
     }
     if (!this._core) raiseError("no core attached.");
     return await this._core.requestIntent(request);
@@ -1837,7 +2010,7 @@ export class Stripe extends HTMLElementCtor {
 
   private async _reportConfirmation(report: ConfirmationReport): Promise<void> {
     if (this._isRemote) {
-      await this._proxy!.invokeWithOptions("reportConfirmation", [report], { timeoutMs: 0 });
+      await this._proxy!.invokeWithOptions("reportConfirmation", [report], { timeoutMs: CORE_RPC_TIMEOUT_MS });
       return;
     }
     if (!this._core) raiseError("no core attached.");
@@ -1846,13 +2019,15 @@ export class Stripe extends HTMLElementCtor {
 
   /**
    * Report a confirmation outcome without letting a rejection escape the
-   * submit flow. The user-facing outcome (`error` state, events) is already
+   * submit flow. Resolves to whether the Core took it: only then does the
+   * status on display say anything about this report. The user-facing outcome (`error` state, events) is already
    * settled by the caller before the report, and the Core / webhook path
    * reconciles terminal state, so a failed report must not turn a declined
    * card into a thrown `submit()`. But it must not vanish either: the
    * former `.catch(() => {})` at every call site hid the 0.10 strict-JSON
    * rejection that kept the Core from ever reaching `succeeded`. Route it
-   * through `Stripe._logger` (phase `report-confirmation`) so an
+   * through `Stripe._logger` (phase `report-confirmation`, or
+   * `report-confirming` for the notice that precedes confirm) so an
    * operator-installed sink sees it.
    *
    * Like the other best-effort RPCs (the cleanup `cancelIntent`s, `reset`),
@@ -1864,21 +2039,37 @@ export class Stripe extends HTMLElementCtor {
    * publishes made after its own send, such a publish can never be
    * mistaken for another call's failure (see `_setErrorStateFromUnknown`).
    */
-  private async _reportConfirmationBestEffort(report: ConfirmationReport): Promise<void> {
+  private async _reportConfirmationBestEffort(report: ConfirmationReport): Promise<boolean> {
     try {
       await this._reportConfirmation(report);
+      return true;
     } catch (e: unknown) {
-      this._safeLog("report-confirmation", e);
+      // A lost `confirming` only costs the `processing` display; a lost result
+      // is worth telling apart from it.
+      this._safeLog(report.outcome === "confirming" ? "report-confirming" : "report-confirmation", e);
+      return false;
     }
   }
 
-  private async _cancelIntent(intentId: string): Promise<void> {
-    if (this._isRemote) {
-      await this._proxy!.invokeWithOptions("cancelIntent", [intentId], { timeoutMs: 0 });
-      return;
+  /**
+   * Resolves to `false` when the Core has no active intent, so that nothing was
+   * cancelled (a 0.3 server answers nothing for either case).
+   */
+  private async _cancelIntent(intentId: string, link: CoreLink = this._coreLink()): Promise<boolean> {
+    if (link.proxy) {
+      return (await link.proxy.invokeWithOptions("cancelIntent", [intentId], { timeoutMs: CORE_RPC_TIMEOUT_MS })) !== false;
     }
-    if (!this._core) raiseError("no core attached.");
-    await this._core.cancelIntent(intentId);
+    if (!link.core) raiseError("no core attached.");
+    return (await link.core.cancelIntent(intentId)) !== false;
+  }
+
+  /**
+   * The Core this element talks to right now. A prepare keeps the one it
+   * started on: after a re-mount, `this._proxy` is another connection whose
+   * Core does not know the old intent.
+   */
+  private _coreLink(): CoreLink {
+    return { proxy: this._proxy, core: this._core };
   }
 
   /**
@@ -1905,7 +2096,7 @@ export class Stripe extends HTMLElementCtor {
 
   private async _coreResume(intentId: string, mode: StripeMode, clientSecret: string): Promise<void> {
     if (this._isRemote) {
-      await this._proxy!.invokeWithOptions("resumeIntent", [intentId, mode, clientSecret], { timeoutMs: 0 });
+      await this._proxy!.invokeWithOptions("resumeIntent", [intentId, mode, clientSecret], { timeoutMs: CORE_RPC_TIMEOUT_MS });
       return;
     }
     if (!this._core) raiseError("no core attached.");
@@ -2003,6 +2194,76 @@ export class Stripe extends HTMLElementCtor {
   private _markSupersede(userAbort: boolean): void {
     this._prepareGeneration++;
     this._supersedeIsUserAbort = userAbort;
+    if (userAbort) this._userAborts++;
+    this._resuming = false;
+    this._recovery = null;
+    this._heldFailures = null;
+    const waiters = [...this._supersedeWaiters];
+    this._supersedeWaiters.clear();
+    for (const stop of waiters) stop();
+  }
+
+  /**
+   * Let go of the prepare / submit in flight, so the next `prepare()` /
+   * `submit()` starts its own instead of joining one that was superseded.
+   * The old one keeps running to clean up after itself; its generation keeps
+   * it from touching the element. Without this, a `reset()` or a re-mount
+   * during a prepare left an empty element, and a confirm that never settles
+   * swallowed every later `submit()`.
+   *
+   * Returns what announces the released `trigger`. Call it once the old form is
+   * gone: a listener may submit again, and must not reach that form.
+   */
+  private _releaseInFlight(): () => void {
+    this._preparePromise = null;
+    return this._releaseSubmit();
+  }
+
+  private _releaseSubmit(): () => void {
+    this._submitPromise = null;
+    if (!this._trigger) return () => {};
+    this._trigger = false;
+    return () => {
+      if (this._trigger) return; // set again meanwhile
+      this.dispatchEvent(new CustomEvent("stripe-checkout:trigger-changed", { detail: false, bubbles: true }));
+    };
+  }
+
+  /** `reset()`: forget the payment if the app has seen that it is out of its hands (`#payment`). */
+  private _forgetShownPayment(): void {
+    const payment = this.#payment;
+    if (!payment) return;
+    payment.shown = false;
+    payment.discarded = true;
+    if (payment.outcome === "open") return;
+    // Seen before the resume RPC returned, by a listener that starts over.
+    if (payment.fromUrl) this._consumeRedirect();
+    this.#payment = null;
+  }
+
+  private _noteOutcome(payment: SentPayment, status: StripeStatus): void {
+    // A challenge that this page is running is part of the confirm.
+    payment.outcome = status === "succeeded" ? "paid"
+      : status === "requires_action" && !payment.running ? "action"
+      : "open";
+  }
+
+  /** Nothing was charged on this intent, and nothing will be unless the form confirms it again. */
+  private _forgetPayment(intentId: string): void {
+    if (this.#payment?.intentId === intentId) this.#payment = null;
+    if (this._sentIntentId === intentId) this._sentIntentId = null;
+  }
+
+  /** Settles like `p`, or rejects as soon as the current prepare is superseded. */
+  private _untilSuperseded<T>(p: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const stop = (): void => reject(new Error("[@csbc-dev/stripe] prepare() superseded."));
+      this._supersedeWaiters.add(stop);
+      p.then(
+        (value) => { this._supersedeWaiters.delete(stop); resolve(value); },
+        (e: unknown) => { this._supersedeWaiters.delete(stop); reject(e as Error); },
+      );
+    });
   }
 
   /**
@@ -2017,10 +2278,19 @@ export class Stripe extends HTMLElementCtor {
    */
   private _maybeAutoPrepare(): void {
     if (!this.isConnected) return;
+    if (!this._hasCore || this._recovery) return;
+    // A payment was sent. Show how it ended if that is not on display yet;
+    // either way, never create a second intent next to it.
+    const payment = this.#payment;
+    if (payment) {
+      if (!payment.shown && !this._paymentElement) {
+        this._recover(payment.fromUrl ? "show" : "prepare", true).catch(() => { /* on `el.error` already, as below */ });
+      }
+      return;
+    }
+    if (this._isPostRedirect()) return;
     if (!this.publishableKey) return;
-    if (!this._core && !this._isRemote) return;
     if (this._paymentElement || this._preparePromise) return;
-    if (this._resuming || this._isPostRedirect()) return;
     this.prepare().catch(() => {
       // Errors are already surfaced via `_setErrorState` inside prepare();
       // swallow here so the auto path does not log unhandled rejections.
@@ -2093,7 +2363,7 @@ export class Stripe extends HTMLElementCtor {
     // past its intent is never useful (Stripe binds it to that single
     // intent) and a test or future refactor that accidentally references
     // it should fail fast, not succeed with a half-stale value.
-    this._clientSecret = "";
+    this.#clientSecret = "";
     // `_preparedMode` is scoped to the mounted Elements lifetime — same
     // as clientSecret. A fresh prepare() reassigns it.
     this._preparedMode = null;
@@ -2105,8 +2375,11 @@ export class Stripe extends HTMLElementCtor {
     this._warnedDangerousReturnUrl = false;
   }
 
-  private async _mountElements(clientSecret: string): Promise<void> {
-    const stripeJs = await this._ensureStripeJs();
+  private async _mountElements(clientSecret: string, gen: number): Promise<void> {
+    const stripeJs = await this._untilSuperseded(this._ensureStripeJs());
+    // Nothing below awaits. A superseded prepare must stop here: the element
+    // may already hold the Elements of the prepare that replaced it.
+    if (gen !== this._prepareGeneration) raiseError("prepare() superseded.");
     // Try the configured `appearance` first; on a Stripe.js
     // `elements()` throw retry once with `appearance: undefined`.
     // The `set appearance` setter has a hot-swap try/catch on the
@@ -2153,6 +2426,16 @@ export class Stripe extends HTMLElementCtor {
         bubbles: true,
       }));
     });
+    paymentElement.on("loaderror", (ev: Record<string, unknown>) => {
+      // Stripe could not load the form (blocked iframe, bad client secret).
+      // `mount()` does not throw for it, so without this the customer saw an
+      // empty box under `status = "collecting"` and no error.
+      if (this._paymentElement !== paymentElement) return;
+      const cause = ev.error && typeof ev.error === "object" ? ev.error as Record<string, unknown> : {};
+      this._setErrorState(this._sanitizeStripeJsError(typeof cause.message === "string"
+        ? cause
+        : { ...cause, message: "[@csbc-dev/stripe] the Payment Element failed to load." }));
+    });
     this._elements = elements;
     this._paymentElement = paymentElement;
   }
@@ -2177,15 +2460,43 @@ export class Stripe extends HTMLElementCtor {
    * scratch (the rolled-back intent is cancelled on the server).
    */
   async prepare(): Promise<void> {
-    if (this._paymentElement && this._elements && this._clientSecret) return;
-    if (this._preparePromise) return this._preparePromise;
-    if (this._resuming || this._isPostRedirect()) {
-      // `_resumeFromRedirect` is the authoritative state rebuild on this
-      // page load — creating another intent now would double-charge.
-      return;
+    if (this._recovery) {
+      const { then, work } = this._recovery;
+      if (then !== "abort") return work;
+      // `abort()` is about the payment so far, this call about the next one.
+      const gen = this._prepareGeneration;
+      await work.catch(() => { /* superseded */ });
+      if (gen !== this._prepareGeneration) raiseError("prepare() superseded.");
+      return this.prepare();
     }
+    if (this._paymentElement && this._elements && this.#clientSecret) return;
+    if (this._preparePromise) return this._preparePromise;
+    // A payment was sent and may have charged the card. If its outcome is on
+    // display there is nothing to prepare (`reset()` starts another payment);
+    // if not, ask for it first. The same goes for a payment that the redirect
+    // URL names: creating an intent instead would double-charge.
+    if (this.#payment?.shown) return;
+    if (this.#payment || this._isPostRedirect()) {
+      if (!this._hasCore) this._refusePrepare("no core attached.");
+      return this.#payment ? this._recover("prepare") : this._resumeFromRedirect();
+    }
+    return this._prepareNew();
+  }
+
+  /**
+   * Reject a `prepare()` and say why on `el.error` as well: auto-prepare
+   * swallows the rejection, and a mispasted key used to leave an empty element
+   * with no error.
+   */
+  private _refusePrepare(message: string): never {
+    this._setErrorState({ message: `[@csbc-dev/stripe] ${message}` });
+    raiseError(message);
+  }
+
+  /** The way to a form when no earlier payment is in the way. */
+  private async _prepareNew(): Promise<void> {
     if (!this.publishableKey) {
-      raiseError("publishable-key is required before prepare().");
+      this._refusePrepare("publishable-key is required before prepare().");
     }
     // Early format check. Stripe publishable keys always have the `pk_`
     // prefix (`pk_live_...` / `pk_test_...` / future `pk_*_...` variants).
@@ -2194,9 +2505,13 @@ export class Stripe extends HTMLElementCtor {
     // message — the local fail-loud here turns a DX cliff into an
     // `[@csbc-dev/stripe]`-prefixed diagnostic.
     if (!this.publishableKey.startsWith("pk_")) {
-      raiseError('publishable-key must be a Stripe publishable key (starts with "pk_").');
+      this._refusePrepare('publishable-key must be a Stripe publishable key (starts with "pk_").');
     }
+    return this._startPrepare();
+  }
 
+  /** The pipeline behind `prepare()`: create an intent, then mount the form. */
+  private _startPrepare(): Promise<void> {
     // Snapshot the mode at the top of prepare so that an attribute flip
     // after this point cannot desync the confirm path.
     const preparedMode: StripeMode = this.mode;
@@ -2205,6 +2520,17 @@ export class Stripe extends HTMLElementCtor {
     // `_invalidateForKeyChange` bumps `_prepareGeneration`, which causes
     // the checks below to abort the rest of this prepare.
     const gen = this._prepareGeneration;
+    const link = this._coreLink();
+    // A new attempt reports its own failures, whatever still goes on about the last.
+    this._heldFailures = null;
+    // Cancel the intent of a prepare that did not finish. After a user abort
+    // the caller waits for it, so `abort()` and the disconnect cleanup, which
+    // wait for this promise, do not cancel a second time or close the
+    // connection under it.
+    const discard = async (intentId: string): Promise<void> => {
+      const cancelled = this._cancelIntent(intentId, link).catch((e: unknown) => { this._safeLog("cancelIntent", e); });
+      if (gen !== this._prepareGeneration && this._supersedeIsUserAbort) await cancelled;
+    };
     const promise = (async () => {
       this._clearErrorState();
       let creation: IntentCreationResult;
@@ -2223,6 +2549,10 @@ export class Stripe extends HTMLElementCtor {
         // catch below.
         if (gen === this._prepareGeneration) {
           this._setErrorStateFromUnknown(e, sent);
+          // The Core may still be working on it and would land on
+          // `collecting` with no form here. Supersede it: the Core then
+          // cancels the intent when it arrives.
+          if ((e as { code?: unknown } | null)?.code === TIMEOUT_CODE) void this._coreReset();
         }
         throw e;
       }
@@ -2233,7 +2563,7 @@ export class Stripe extends HTMLElementCtor {
       // requires_payment_method row forever. The cleanup handler decides
       // whether to auto-retry based on the supersede reason.
       if (gen !== this._prepareGeneration) {
-        this._cancelIntent(creation.intentId).catch((e: unknown) => { this._safeLog("cancelIntent", e); });
+        await discard(creation.intentId);
         raiseError("prepare() superseded.");
       }
       // Latch the intent id BEFORE the `_mountElements` await so a
@@ -2245,8 +2575,8 @@ export class Stripe extends HTMLElementCtor {
       // intent already exists at Stripe — leaking a `requires_payment_
       // method` row until natural expiry.
       //
-      // `_clientSecret` and `_preparedMode` are NOT latched here:
-      //   - `_clientSecret` (SPEC §5.2) MUST NOT widen its lifetime —
+      // `#clientSecret` and `_preparedMode` are NOT latched here:
+      //   - `#clientSecret` (SPEC §5.2) MUST NOT widen its lifetime —
       //     it stays a local argument until mount succeeds. The Shell
       //     never needs the secret on the failure path, and a latch
       //     would also widen its retention window across the
@@ -2257,19 +2587,19 @@ export class Stripe extends HTMLElementCtor {
       //     `_requestIntent` and `_mountElements` would observe a
       //     non-null `_preparedMode` and skip the auto-prepare path.
       this._preparedIntentId = creation.intentId;
-      // Defer field-assignment of `_clientSecret` until AFTER `_mountElements`
+      // Defer field-assignment of `#clientSecret` until AFTER `_mountElements`
       // succeeds (SPEC §5.2 — secrets MUST NOT be retained for longer than
       // strictly necessary). Mounting only needs the value as an argument,
       // so on the failure path the secret never lands on `this`. Pre-mount
       // assignment widened the lifetime of the secret across the entire
       // `_mountElements` await for no benefit.
       try {
-        await this._mountElements(creation.clientSecret);
+        await this._mountElements(creation.clientSecret, gen);
       } catch (e: unknown) {
         // Elements mount failed — roll back the intent on the server so it
         // does not sit in requires_payment_method forever billing nothing
         // but leaking a row. cancelIntent is a no-op for SetupIntents.
-        this._cancelIntent(creation.intentId).catch((e: unknown) => { this._safeLog("cancelIntent", e); });
+        const discarded = discard(creation.intentId);
         // Release the early-latched intent id on the mount-failure path
         // so a subsequent abort/disconnect does not double-cancel the
         // intent we already canceled here.
@@ -2282,24 +2612,25 @@ export class Stripe extends HTMLElementCtor {
         if (gen === this._prepareGeneration) {
           this._setErrorStateFromUnknown(e, SHELL_SIDE_FAILURE);
         }
+        await discarded;
         throw e;
       }
-      // Config superseded during _mountElements (loader race inside
-      // _ensureStripeJs, or user action). Tear down and cancel.
+      // Superseded by a listener that ran inside _mountElements. Tear down
+      // and cancel.
       if (gen !== this._prepareGeneration) {
         this._teardownElements();
-        this._cancelIntent(creation.intentId).catch((e: unknown) => { this._safeLog("cancelIntent", e); });
+        await discard(creation.intentId);
         // Same release as the mount-failure branch above.
         if (this._preparedIntentId === creation.intentId) {
           this._preparedIntentId = null;
         }
         raiseError("prepare() superseded.");
       }
-      this._clientSecret = creation.clientSecret;
+      this.#clientSecret = creation.clientSecret;
       this._preparedMode = preparedMode;
       // `_preparedIntentId` was already latched immediately after
       // `_requestIntent` (see above); re-assign here as a no-op for
-      // symmetry with `_preparedMode` / `_clientSecret`.
+      // symmetry with `_preparedMode` / `#clientSecret`.
       this._preparedIntentId = creation.intentId;
     })();
     this._preparePromise = promise;
@@ -2324,6 +2655,10 @@ export class Stripe extends HTMLElementCtor {
    * mounted Elements — if not, `submit()` waits for an in-flight prepare
    * or kicks one off, then fails with "not prepared" if Elements still
    * isn't mounted by then (e.g. missing publishable-key).
+   *
+   * Once the payment has succeeded it does nothing: Stripe would answer the
+   * second confirm with an error, and the customer has paid. Call `reset()`
+   * and `prepare()` for another payment.
    *
    * Legal outcomes:
    *   - succeeded / processing / requires_action / failed → `reportConfirmation`
@@ -2351,6 +2686,7 @@ export class Stripe extends HTMLElementCtor {
   }
 
   private async _submitImpl(): Promise<void> {
+    if (this._isPaid()) return;
     this._clearErrorState();
 
     // Snapshot the prepare-generation BEFORE awaiting any in-flight
@@ -2370,42 +2706,74 @@ export class Stripe extends HTMLElementCtor {
     // cleanup auto-retries prepare itself, so submit should wait for that
     // and proceed via the auto-prepare branch. Only user-abort must fail
     // loud.
-    const preEnterGen = this._prepareGeneration;
+    const userAborts = this._userAborts;
+    const failIfAborted = (): void => {
+      // The user fired reset() / abort() / disconnect during the prepare
+      // wait. Going on would silently undo that: create a brand new intent
+      // for the same `submit()` call, or confirm the form of the attempt
+      // that came after it. Fail loud so the caller observes the supersede,
+      // can re-arm prepare deliberately, and is not surprised by a charge
+      // that bypassed the abort. (A config change, `_invalidateForKeyChange`,
+      // falls through: its cleanup already scheduled a fresh auto-prepare,
+      // and the auto-prepare branch below will pick it up.)
+      if (userAborts === this._userAborts) return;
+      const err = new Error("[@csbc-dev/stripe] submit() superseded by reset() / abort() / disconnect during prepare wait — call prepare() explicitly to retry.");
+      // Not over an attempt that has taken the place of this one.
+      const replaced = (this._paymentElement !== null && this._paymentElement !== form)
+        || (this._preparePromise !== null && this._preparePromise !== awaited)
+        || (this._recovery !== null && this._recovery.then !== "abort");
+      if (!replaced) this._setErrorState({ code: "submit_superseded", message: err.message });
+      throw err;
+    };
+    const form = this._paymentElement;
+    const awaited = this._preparePromise;
 
-    if (this._preparePromise) {
+    // With a recovery under way, `prepare()` below knows what to wait for.
+    if (awaited && !this._recovery) {
       // Propagate the prior prepare's rejection instead of swallowing it.
       // The old behavior — swallow + fall through to a second `prepare()`
       // call below — would create a second PaymentIntent while the first
       // prepare's best-effort `_cancelIntent(creation.intentId)` is still
       // in flight, leaving the app with one canceled + one live intent
       // and the original failure hidden from the caller.
-      await this._preparePromise;
+      const gen = this._prepareGeneration;
+      try {
+        await awaited;
+      } catch (e: unknown) {
+        failIfAborted();
+        // A new publishable key cut it off: go on with the prepare for that one.
+        if (gen === this._prepareGeneration) throw e;
+      }
     }
-    if (preEnterGen !== this._prepareGeneration && this._supersedeIsUserAbort) {
-      // The user fired reset() / abort() / disconnect during the prepare
-      // wait. Auto-prepare here would silently undo the user's abort and
-      // create a brand new intent for the same `submit()` call. Fail
-      // loud so the caller observes the supersede, can re-arm prepare
-      // deliberately, and is not surprised by a charge that bypassed the
-      // abort. (Config-change supersedes — `_supersedeIsUserAbort=false`,
-      // set by `_invalidateForKeyChange` — fall through; their cleanup
-      // already scheduled a fresh auto-prepare and the auto-prepare
-      // branch below will pick it up.)
-      const err = new Error("[@csbc-dev/stripe] submit() superseded by reset() / abort() / disconnect during prepare wait — call prepare() explicitly to retry.");
-      this._setErrorState({ code: "submit_superseded", message: err.message });
-      throw err;
-    }
-    if (!this._paymentElement || !this._elements || !this._clientSecret) {
+    failIfAborted();
+    if (!this._paymentElement || !this._elements || !this.#clientSecret) {
       // Auto-prepare as an ergonomic fallback. Only reachable when no
       // prior `prepare()` was in flight (the await above already either
       // succeeded or threw). Users who set attrs before appendChild get
       // auto-prepare for free in connectedCallback; this branch covers
       // the path where attrs arrive later and the user then calls
       // `submit()` directly without an explicit `prepare()`.
-      await this.prepare();
+      try {
+        await this.prepare();
+      } catch (e: unknown) {
+        failIfAborted();
+        throw e;
+      }
+      failIfAborted();
+      // `prepare()` may have found that an earlier payment went through, or is
+      // on its way.
+      if (this.#payment?.shown) return;
     }
-    if (!this._paymentElement || !this._elements || !this._clientSecret) {
+    if (!this._paymentElement || !this._elements || !this.#clientSecret) {
       const err = new Error("[@csbc-dev/stripe] Elements not mounted — prepare() did not complete.");
+      this._setErrorState({ message: err.message });
+      throw err;
+    }
+
+    // Confirming without a Core would charge the card with nobody to record
+    // it: the form survives a dropped WebSocket until the element is re-mounted.
+    if (!this._hasCore) {
+      const err = new Error("[@csbc-dev/stripe] no core attached.");
       this._setErrorState({ message: err.message });
       throw err;
     }
@@ -2450,7 +2818,7 @@ export class Stripe extends HTMLElementCtor {
     }
     const common = {
       elements: this._elements!,
-      clientSecret: this._clientSecret,
+      clientSecret: this.#clientSecret,
       confirmParams: returnUrl ? { return_url: returnUrl } : {},
       // `redirect: "if_required"` lets confirmPayment resolve inline for
       // non-redirect PaymentMethods (cards without 3DS challenge) and only
@@ -2504,19 +2872,37 @@ export class Stripe extends HTMLElementCtor {
       this._setErrorState(invariantErr);
       raiseError(invariantErr.message);
     }
+    // From here on the card may be charged. Remember the intent until its
+    // result is known, stop treating it as ours to cancel, and let the Core
+    // show `processing` (SPEC §4). The report is not awaited: it must leave
+    // before confirm starts, not delay it.
+    const retry = this.#payment !== null;
+    this._sentIntentId = intentIdForReport;
+    const payment: SentPayment = this.#payment = {
+      intentId: intentIdForReport, clientSecret: this.#clientSecret, mode: confirmMode,
+      outcome: "open", shown: false, generation: submitGen,
+      running: true, discarded: false, fromUrl: false, then: "prepare",
+    };
+    void this._reportConfirmationBestEffort({ intentId: intentIdForReport, outcome: "confirming" });
     try {
       result = confirmMode === "payment"
         ? await stripeJs.confirmPayment(common)
         : await stripeJs.confirmSetup(common);
+      payment.running = false;
     } catch (e: unknown) {
+      payment.running = false;
       // Superseded mid-confirm (abort / reset / disconnect). The user-
       // visible truth is their terminate request — swallow the confirm
       // throw entirely rather than surface it through `this.error` or a
       // `stripe-checkout:error` event, and skip the Core report (Core will
       // drop it anyway; calling it on a null `_activeIntent` would still
       // add a no-op round-trip across the remote transport).
-      if (submitGen !== this._prepareGeneration) return;
-      this._setErrorStateFromUnknown(e, SHELL_SIDE_FAILURE);
+      if (submitGen !== this._prepareGeneration) {
+        this._noteLateResult(payment, { error: e }, retry);
+        return;
+      }
+      // The response was lost but the webhook has already reported success.
+      if (this._isPaid()) return;
       // Sanitize the throw before piping its message into a
       // `reportConfirmation` payload that crosses the wire. A browser
       // extension / proxy / custom loader can decorate Stripe.js's
@@ -2531,24 +2917,31 @@ export class Stripe extends HTMLElementCtor {
       const rawThrowError = (e && typeof e === "object")
         ? this._sanitizeStripeJsError(e as Record<string, unknown>)
         : { message: "confirm threw." };
-      await this._reportConfirmationBestEffort({
-        intentId: intentIdForReport,
-        outcome: "failed",
-        error: rawThrowError,
-      });
+      if (isRefusal(e, retry)) {
+        await this._applyRefusal(intentIdForReport, rawThrowError);
+        throw e;
+      }
+      await this._applyLostAnswer(intentIdForReport, rawThrowError, submitGen);
+      // Discarded meanwhile, or it went through (or is on its way) after all.
+      if (submitGen !== this._prepareGeneration || payment.shown) return;
       throw e;
     }
 
-    if (submitGen !== this._prepareGeneration) return;
+    if (submitGen !== this._prepareGeneration) {
+      this._noteLateResult(payment, result, retry);
+      return;
+    }
 
     if (result.error) {
+      const settled = settledIntentOf(result.error);
+      if (settled) {
+        await this._applyIntentOutcome(settled, intentIdForReport, submitGen);
+        return;
+      }
+      if (this._isPaid()) return; // the webhook was faster
       const err = this._sanitizeStripeJsError(result.error);
-      this._setErrorState(err);
-      await this._reportConfirmationBestEffort({
-        intentId: intentIdForReport,
-        outcome: "failed",
-        error: err,
-      });
+      if (isRefusal(result.error, retry)) await this._applyRefusal(intentIdForReport, err);
+      else await this._applyLostAnswer(intentIdForReport, err, submitGen);
       return;
     }
 
@@ -2578,10 +2971,87 @@ export class Stripe extends HTMLElementCtor {
     await this._applyIntentOutcome(intent, intentIdForReport, submitGen);
   }
 
+  /** Stripe said no: nothing was charged. The form stays for another try. */
+  private async _applyRefusal(intentId: string, err: StripeError): Promise<void> {
+    const gen = this._prepareGeneration;
+    this._forgetPayment(intentId);
+    // A local Core announces the report's error on this element itself.
+    const local = this._core !== null;
+    if (!local) this._setErrorState(err);
+    await this._reportConfirmationBestEffort({ intentId, outcome: "failed", error: err });
+    if (local && gen === this._prepareGeneration && !this.error) this._setErrorState(err);
+  }
+
+  /**
+   * The confirm's answer was lost, so nobody here knows whether the card was
+   * charged. Do not call it a failure: the Core asks Stripe and publishes what
+   * it finds (`err` if the payment did not go through). `#payment` stays even
+   * then, because the confirm may still be on its way to Stripe.
+   */
+  private async _applyLostAnswer(intentId: string, err: StripeError, submitGen: number): Promise<void> {
+    const asked = await this._reportConfirmationBestEffort({ intentId, outcome: "unknown", error: err });
+    if (submitGen !== this._prepareGeneration || this._isPaid()) return;
+    if (asked) this._notePending(intentId);
+    // The Core could not be asked, so nobody has said anything yet. (Without
+    // a Core, `transport_unavailable` is on display already.)
+    if (this._hasCore && !this.#payment?.shown && !this.error) this._setErrorState(err);
+  }
+
+  /**
+   * The Core has taken a report, and shows that the payment is on its way. Call
+   * it only then: `processing` is on display from the moment confirm starts.
+   */
+  private _notePending(intentId: string): void {
+    const payment = this.#payment;
+    if (payment?.intentId !== intentId || payment.outcome === "paid" || !this._paymentPending()) return;
+    payment.shown = true;
+    this._noteOutcome(payment, this.status);
+  }
+
+  /**
+   * A confirm that settled after `reset()` / `abort()` / a disconnect. What it
+   * says is not shown as such: the Core decides. If the element has cleared its
+   * display, a refusal settles the payment, and anything else waits for the next
+   * `prepare()`. If it is showing this payment again (after a re-mount, or
+   * because the cancel was refused), the display is out of date: ask the Core
+   * once more.
+   */
+  private _noteLateResult(
+    payment: SentPayment,
+    result: { paymentIntent?: Record<string, unknown>; setupIntent?: Record<string, unknown>; error?: unknown },
+    retry: boolean,
+  ): void {
+    const status = (result.paymentIntent ?? result.setupIntent)?.status;
+    const refused = isRefusal(result.error, retry) || status === "requires_payment_method" || status === "canceled";
+    if (!refused) {
+      this._safeLog("late-confirmation", new Error(
+        `[@csbc-dev/stripe] ${payment.intentId} may have been charged after the attempt was discarded (${typeof status === "string" ? status : "no answer"}).`,
+      ));
+    }
+    if (this.#payment !== payment) return; // cancelled meanwhile
+    if (payment.generation === this._prepareGeneration) void this._askAgain(payment);
+    else if (refused) this._forgetPayment(payment.intentId);
+  }
+
+  private async _askAgain(payment: SentPayment): Promise<void> {
+    const gen = this._prepareGeneration;
+    while (this._recovery) await this._recovery.work.catch(() => { /* reported already */ });
+    if (gen !== this._prepareGeneration || this.#payment !== payment || !this._hasCore || this._isPaid()) return;
+    // The element was showing this payment, so a failure is news to the customer
+    // and is announced, unless the app has asked for another form already.
+    const then = payment.then === "abort" ? "abort" : payment.discarded ? "prepare" : "show";
+    await this._recover(then, true).catch(() => { /* on `el.error` already */ });
+  }
+
   /**
    * Tear down Elements + return the Core to idle. Does NOT call the Stripe
    * API to cancel the intent — use `abort()` for that. `reset()` is the
    * cheap "user navigated away / UI wants a clean slate" path.
+   *
+   * It does not prepare again: call `prepare()` after it to show a new form
+   * (SPEC §5.4). Both can be called back to back, also while an earlier
+   * prepare or submit is still in flight. If nobody knows yet whether the last
+   * confirm charged the card, that `prepare()` finds out first (`_recover`).
    */
   reset(): void {
     // Supersede any in-flight prepare() BEFORE teardown, so a prepare
@@ -2589,20 +3059,36 @@ export class Stripe extends HTMLElementCtor {
     // silently re-mount / re-seed state after reset returned. User-abort
     // semantics — cleanup must NOT auto-retry.
     this._markSupersede(true);
+    const announce = this._releaseInFlight();
+    this._forgetShownPayment();
     this._teardownElements();
-    this._clearErrorState();
+    // Before the local error: clearing that one announces what is under it.
     this._coreReset().catch((e: unknown) => { this._safeLog("reset", e); });
+    this._clearErrorState();
+    announce();
   }
 
   /**
    * Cancel the in-flight intent on the server and tear down Elements.
-   * Safe to call when there is no active intent (no-op).
+   * Safe to call when there is no active intent (no-op). A payment that was
+   * sent and whose outcome is not on display, because `reset()` came first or
+   * the connection was replaced, is resumed and then cancelled. If Stripe no
+   * longer cancels it, the element shows how it ended.
    */
   async abort(): Promise<void> {
     // Same rationale as `reset()`: stop any in-flight prepare before the
     // teardown + cancel sequence so a parked prepare cannot resume and
     // undo the abort afterward.
     this._markSupersede(true);
+    // The prepare is not released here, unlike in `reset()`: it is awaited
+    // below, and a new one must not slip in before this abort has read which
+    // intent to cancel.
+    const announce = this._releaseSubmit();
+    await this._track("abort", () => this._abort(announce)).catch(() => { /* superseded */ });
+  }
+
+  private async _abort(announce: () => void): Promise<void> {
+    const gen = this._prepareGeneration;
     // In remote mode, `this.intentId` reads from `_remoteValues.intentId`
     // — populated asynchronously by `update` frames from the Core. If a
     // prepare is still in flight (Core may already have created the
@@ -2634,6 +3120,13 @@ export class Stripe extends HTMLElementCtor {
       // died in. Swallow and continue; any lingering error is already on
       // `this.error` via prepare's own `_setErrorState`.
       await preparePromise.catch(() => { /* supersede / prior failure */ });
+      // `reset()`, another `abort()` or a re-mount came meanwhile: what the
+      // element holds now is not this call's to take down. The old prepare has
+      // cancelled its own intent.
+      if (gen !== this._prepareGeneration) {
+        announce();
+        return;
+      }
     }
     // Prefer the locally-captured `_preparedIntentId` over `this.intentId`.
     // In remote mode, `this.intentId` reads from `_remoteValues.intentId`
@@ -2643,7 +3136,17 @@ export class Stripe extends HTMLElementCtor {
     // `_preparedIntentId` is captured at the prepare success site and
     // therefore tracks the actual intent we just created. `submit()`
     // already uses this same fallback (`_preparedIntentId ?? this.intentId`).
+    //
+    // A payment that is not on display is not active on the Core either, so it
+    // has to be resumed first. `this.intentId` may still name it for a moment
+    // after a `reset()`.
+    const payment = this.#payment;
+    const active = payment !== null && (payment.shown || payment.intentId === this._preparedIntentId);
     const id = this._preparedIntentId ?? this.intentId;
+    if (payment) {
+      payment.discarded = true;
+      payment.then = "abort";
+    }
     // Defense-in-depth: `_teardownElements` is internally try/catch-wrapped
     // on every Stripe.js call, so reaching here with a throw should be
     // impossible today — but a future refactor that adds a non-wrapped
@@ -2656,25 +3159,31 @@ export class Stripe extends HTMLElementCtor {
     // Mirrors the `reportFailure` shape used in `_disposeRemoteWithBestEffortReset`.
     try { this._teardownElements(); }
     catch (err) { this._safeLog("teardown", err); }
-    if (id) {
-      // Best-effort, like every cleanup cancel (SPEC §7.6 / §8): the
-      // rejection never reaches `el.error` — if the Core published an
-      // `error` for it, the mirror (remote) or the Core's own dispatch
-      // (local) has reported that once — and it is never dropped silently
-      // either: it goes to `Stripe._logger`, same phase as the orphan
-      // cancels in prepare(), `_invalidateForKeyChange` and
-      // `_disposeRemoteWithBestEffortReset`.
-      try {
-        await this._cancelIntent(id);
-      } catch (e: unknown) {
-        this._safeLog("cancelIntent", e);
+    const cancelled = this._holdFailures(async () => {
+      if (payment) {
+        if (this._hasCore) await this._settlePayment(payment, "abort", gen, !active);
+      } else if (id) {
+        // Best-effort, like every cleanup cancel (SPEC §7.6 / §8): the
+        // rejection never reaches `el.error` — if the Core published an
+        // `error` for it, the mirror (remote) or the Core's own dispatch
+        // (local) reports that once — and it is never dropped silently
+        // either: it goes to `Stripe._logger`, same phase as the orphan
+        // cancels in prepare(), `_invalidateForKeyChange` and
+        // `_disposeRemoteWithBestEffortReset`.
+        await this._cancelIntent(id).catch((e: unknown) => { this._safeLog("cancelIntent", e); });
+      } else {
+        // Best-effort too: `_coreReset` routes a failure (a disposed local
+        // Core throws from `reset()`) to `_safeLog("reset", e)` and never
+        // rejects, so abort() still resolves.
+        await this._coreReset();
       }
-    } else {
-      // Best-effort too: `_coreReset` routes a failure (a disposed local
-      // Core throws from `reset()`) to `_safeLog("reset", e)` and never
-      // rejects, so abort() still resolves.
-      await this._coreReset();
-    }
+    });
+    // Nobody has confirmed this intent, so the next `prepare()` need not wait
+    // for Stripe to cancel it.
+    if (!payment) this._recovery = null;
+    // After the cancel has left: a listener may call into the element.
+    announce();
+    await cancelled;
   }
 
   // --- Confirmation result helpers ---
@@ -2770,6 +3279,8 @@ export class Stripe extends HTMLElementCtor {
 
     switch (status) {
       case "succeeded":
+      // A manual-capture authorization: the customer is done (SPEC §4).
+      case "requires_capture":
         if (!stillCurrent()) return;
         await this._reportConfirmationBestEffort({
           intentId,
@@ -2787,17 +3298,17 @@ export class Stripe extends HTMLElementCtor {
       case "requires_action":
       case "requires_confirmation":
         if (!stillCurrent()) return;
-        await this._reportConfirmationBestEffort({
+        if (await this._reportConfirmationBestEffort({
           intentId,
           outcome: "requires_action",
-        });
+        }) && stillCurrent()) this._notePending(intentId);
         break;
       case "processing":
         if (!stillCurrent()) return;
-        await this._reportConfirmationBestEffort({
+        if (await this._reportConfirmationBestEffort({
           intentId,
           outcome: "processing",
-        });
+        }) && stillCurrent()) this._notePending(intentId);
         break;
       case "requires_payment_method":
       case "canceled": {
@@ -2806,12 +3317,7 @@ export class Stripe extends HTMLElementCtor {
         const err = lastErr && typeof lastErr === "object"
           ? this._sanitizeStripeJsError(lastErr as Record<string, unknown>)
           : { message: "Payment failed." };
-        this._setErrorState(err);
-        await this._reportConfirmationBestEffort({
-          intentId,
-          outcome: "failed",
-          error: err,
-        });
+        await this._applyRefusal(intentId, err);
         break;
       }
       default: {
@@ -2840,7 +3346,8 @@ export class Stripe extends HTMLElementCtor {
   /**
    * On connect, check whether we are in the post-3DS page load. Stripe
    * redirects to `return_url` with `payment_intent=pi_xxx` (or
-   * `setup_intent=seti_xxx`) in the query string. When present, hand the
+   * `setup_intent=seti_xxx`) in the query string. When present, remember it
+   * like a payment confirmed on this page (`#payment`) and hand the
    * intent id off to the Core's `resumeIntent` RPC — the Core performs a
    * server-side `retrieveIntent` (authoritative, expanded
    * `payment_method`) and rebuilds `_activeIntent` + observable state.
@@ -2855,11 +3362,11 @@ export class Stripe extends HTMLElementCtor {
    * webhook updates and `cancelIntent` calls normally.
    */
   private async _resumeFromRedirect(): Promise<void> {
-    if (this._resumed || this._resuming) return;
+    if (this._resumed || this._recovery) return;
     // No Core attached yet. Leave the call to the next trigger point
     // (`attachLocalCore` / `_connectRemote`); the URL params are still
     // readable then and the resume can fire for real.
-    if (!this._core && !this._isRemote) return;
+    if (!this._hasCore) return;
 
     const params = new URLSearchParams(globalThis.location?.search ?? "");
     // Duplicate-key defense. `URLSearchParams.get` returns the FIRST
@@ -2894,6 +3401,12 @@ export class Stripe extends HTMLElementCtor {
           },
           bubbles: true,
         }));
+        // Neither resume nor prepare runs for such a URL, so say so on
+        // `el.error` as well: the warning alone left an empty element.
+        this._setErrorState({
+          code: "redirect_url_ambiguous",
+          message: `[@csbc-dev/stripe] the page URL repeats "${k}"; open the page from a clean URL.`,
+        });
         return;
       }
     }
@@ -2953,34 +3466,165 @@ export class Stripe extends HTMLElementCtor {
     }
     if (!intentId || !clientSecret || !mode) return;
 
+    // Asked before, without an answer: keep what is known about it.
+    if (this.#payment?.intentId !== intentId) {
+      this.#payment = {
+        intentId, clientSecret, mode,
+        outcome: "open", shown: false, generation: this._prepareGeneration,
+        running: false, discarded: false, fromUrl: true, then: "show",
+      };
+    }
+    await this._recover("show", true).catch(() => { /* superseded */ });
+  }
+
+  /**
+   * The redirect URL has served its purpose: the Core gave a definitive answer
+   * about its intent, so neither a reload nor this element resumes it again.
+   */
+  private _consumeRedirect(): void {
+    this._resumed = true;
+    this._stripRedirectParamsFromUrl();
+  }
+
+  /** A method, not a comparison: the status changes across the awaits of `submit()`. */
+  private _isPaid(): boolean {
+    // Not `this.status`: after `reset()` the remote mirror still says
+    // `succeeded` until the Core's update arrives.
+    return this.#payment !== null && this.#payment.shown && this.#payment.outcome === "paid";
+  }
+
+  /** The payment left the customer's hands but has not settled. */
+  private _paymentPending(): boolean {
+    return this.status === "processing" || this.status === "requires_action";
+  }
+
+  /** Register `run` as the work that `prepare()` and `submit()` wait for. */
+  private _track(then: Settlement, run: () => Promise<void>): Promise<void> {
+    // Registered before `run` starts: it dispatches events, and a listener may
+    // call `prepare()`.
+    let start!: (work: Promise<void>) => void;
+    const work = new Promise<void>((resolve) => { start = resolve; });
+    const recovery = this._recovery = { then, work };
+    const cleanup = (): void => { if (this._recovery === recovery) this._recovery = null; };
+    work.then(cleanup, cleanup);
+    start(run());
+    return work;
+  }
+
+  /**
+   * Keep failure events back while `run` works, then announce what is still a
+   * failure. A supersede drops them (`_markSupersede`).
+   */
+  private async _holdFailures<T>(run: () => Promise<T>): Promise<T> {
+    const held = this._heldFailures = new Set<"status" | "error">();
+    try {
+      return await run();
+    } finally {
+      if (this._heldFailures === held) {
+        this._heldFailures = null;
+        if (held.has("status") && this.status === "failed") {
+          this.dispatchEvent(new CustomEvent("stripe-checkout:status-changed", { detail: "failed", bubbles: true }));
+        }
+        if (held.has("error") && this.error) {
+          this.dispatchEvent(new CustomEvent("stripe-checkout:error", { detail: this.error, bubbles: true }));
+        }
+      }
+    }
+  }
+
+  /**
+   * Find out how the payment in `#payment` ended before the element shows a
+   * form again (SPEC §5.4):
+   *
+   * - succeeded, or still pending: shown as such; no form, no new intent.
+   * - failed: the old intent is cancelled first, then a new one is prepared.
+   *   Only the cancel makes sure that a confirm still under way cannot charge
+   *   the card next to the new payment. If Stripe refuses it, the payment may
+   *   have just gone through: ask once more and show that.
+   * - no answer: kept; the next connection or `prepare()` asks again.
+   * - no such intent: forgotten, `prepare()` creates a new one.
+   *
+   * Rejects like `prepare()`. `auto`: nobody called `prepare()`, so a missing
+   * publishable key is no error.
+   */
+  private _recover(then: Settlement, auto = false): Promise<void> {
+    return this._track(then, async () => {
+      const gen = this._prepareGeneration;
+      const payment = this.#payment!;
+      payment.then = then;
+      this._clearErrorState();
+      const settle = (): Promise<boolean> => this._settlePayment(payment, then, gen);
+      const cancelled = await (then === "show" ? settle() : this._holdFailures(settle));
+      if (gen !== this._prepareGeneration) raiseError("prepare() superseded.");
+      if (then === "prepare" && cancelled && (this.publishableKey || !auto)) await this._prepareNew();
+    });
+  }
+
+  /**
+   * `true` when the old intent is cancelled and can no longer charge.
+   * `ask: false`: it is the Core's active intent, so cancel it right away.
+   */
+  private async _settlePayment(payment: SentPayment, then: Settlement, gen: number, ask = true): Promise<boolean> {
+    const current = (): boolean => gen === this._prepareGeneration && this.#payment === payment;
+    payment.generation = gen;
+    let status: StripeStatus | null = this.status;
+    // A confirm that settles while the Core reads the intent makes that view
+    // out of date, so read again: "failed" may be from before the payment.
+    for (let stale = ask; stale;) {
+      const ran = payment.running;
+      status = await this._showConfirmation(payment);
+      if (!current() || status === null) return false;
+      stale = status === "failed" && ran && !payment.running;
+    }
+    // While the confirm of this page still runs, "failed" only means "not yet",
+    // and the answer is on its way (`_noteLateResult`). A cancel now would hit
+    // the payment the customer is making: Stripe takes it once the confirm has
+    // ended in an authorization or a voucher. Unless the app asked to start
+    // over: then the challenge it runs is off, too.
+    const startOver = payment.running && payment.discarded;
+    if (then === "abort" || (then === "prepare"
+      && (status === "failed" ? !payment.running || startOver : status === "requires_action" && startOver))) {
+      const result = await this._cancelPayment(payment);
+      if (result === "cancelled") return true;
+      if (!current()) return false;
+      if (result === "inactive" && !ask) return this._settlePayment(payment, then, gen);
+      if (this._isPaid()) return false;
+      status = await this._showConfirmation(payment);
+      if (!current()) return false;
+    }
+    if (status === "failed" && payment.running) {
+      // Not a failure as long as the answer is out.
+      const shown = await this._reportConfirmationBestEffort({ intentId: payment.intentId, outcome: "confirming" });
+      if (shown && current() && this.status === "processing") payment.shown = true;
+    }
+    return false;
+  }
+
+  private async _cancelPayment(payment: SentPayment): Promise<"cancelled" | "refused" | "inactive"> {
+    try {
+      if (!await this._cancelIntent(payment.intentId)) return "inactive";
+    } catch (e: unknown) {
+      this._safeLog("cancelIntent", e);
+      return "refused";
+    }
+    // Also when superseded meanwhile: the intent is dead, whoever asks next.
+    this._forgetPayment(payment.intentId);
+    return "cancelled";
+  }
+
+  /**
+   * Resume the intent of `payment` on the current Core, after the 3DS return
+   * as well as after a lost connection or answer. Returns the status it landed
+   * on, or `null` when the Core gave none. Never rejects.
+   */
+  private async _showConfirmation(payment: SentPayment): Promise<StripeStatus | null> {
+    if (!this._hasCore) return null;
+    // A supersede (reset / abort / disconnect / a new key) takes the resume
+    // away from this call: it must not touch the element or the URL any more.
+    const gen = this._prepareGeneration;
+    payment.shown = false;
     this._resuming = true;
-    // Snapshot the supersede generation BEFORE the await so a concurrent
-    // `_markSupersede(true)` (reset / abort / disconnect) cancels this
-    // resume's terminal write-backs to `_resumed` / URL strip. Without
-    // this, a portal/teleport that does `el.remove()` mid-resume and
-    // then re-appends would observe `disconnectedCallback` clear
-    // `_resumed = false`, but the still-in-flight `_resumeFromRedirect`
-    // would re-latch `_resumed = true` in its `finally` — silently
-    // wedging the next mount's `_isPostRedirect()` check and dropping
-    // any fresh 3DS URL on the floor. The generation snapshot pins
-    // "this resume call still owns the resume slot" exactly the way
-    // prepare()'s `gen` snapshot already pins "this prepare still
-    // represents the current config."
-    const resumeGen = this._prepareGeneration;
-    // Only mark the URL "consumed" when the Core gave a definitive answer
-    // (success or a decisive rejection, see `_isDecisiveResumeCode`) for
-    // THIS resume call. Everything else — transport-level failures
-    // (WebSocket close mid-invoke, cmd-send throw, a producer-side
-    // rejection), and a Core failure without a taxonomy `code` (provider
-    // `retrieveIntent` could not reach `api.stripe.com`, a validation
-    // throw, a superseded generation) — must leave `_resumed = false` and
-    // the URL params intact so a later trigger — reconnect, component
-    // re-mount, page reload — can retry. Stripping on such a failure is the
-    // path that creates duplicate-charge exposure: the 3DS flow already
-    // cleared at Stripe's end, but the app would have no way to fold the
-    // real intent's terminal state back into observable state and would
-    // auto-prepare a NEW intent for the same cart.
-    //
+    this._sentIntentId = payment.intentId;
     // Snapshot the Core-error window right before the RPC goes out, so the
     // only Core publishes this resume consults are the ones made AFTER it
     // was sent on this connection. The initial `sync` snapshot — even when
@@ -2993,46 +3637,47 @@ export class Stripe extends HTMLElementCtor {
     // whenever the snapshot carried an old error. In local mode the window
     // has no session and never matches a publish.
     const sent = this._coreErrorWindow();
-    let decisive = false;
     try {
-      await this._coreResume(intentId, mode, clientSecret);
-      decisive = true;
+      await this._coreResume(payment.intentId, payment.mode, payment.clientSecret);
     } catch (e: unknown) {
-      this._setErrorStateFromUnknown(e, sent);
-      // One rule for both modes: the failure is decisive iff the Core's
-      // answer carries a Stripe-taxonomy `code`. Local mode reads it off
+      if (gen !== this._prepareGeneration) return null;
+      this._resuming = false;
+      if (this._isPaid()) return this.status; // a webhook was faster
+      // One rule for both modes: which failure it is depends only on the
+      // Stripe-taxonomy `code` of the Core's answer. Local mode reads it off
       // the thrown error. Remote mode reads the same code off the
       // rejection — since @wc-bindable/remote 0.10 the throw envelope
       // carries the producer's string `code` — or, as a backstop, off the
       // error the Core published for this call (its `error` update
       // precedes the `throw` on the FIFO channel, and an older producer
-      // forwards no `code` on the throw). Remote-layer codes
-      // (`WC_BINDABLE_*`, `WCB_REMOTE_*`) are upper-case and never match,
-      // so a failure that never reached the Core classifies as transient;
-      // so does a Core failure whose sanitized error has no `code`, in both
-      // modes.
-      // The backstop is the same `_coreNotificationOf` that decides who
-      // reports the failure on `el.error`, so a remote-layer rejection
-      // never borrows a code another call published inside its window.
-      decisive = Stripe._isDecisiveResumeCode(Stripe._errorCodeOf(e))
-        || Stripe._isDecisiveResumeCode(this._coreNotificationOf(e, sent)?.code);
-    } finally {
-      this._resuming = false;
-      // Apply the terminal latch only if THIS resume call still owns the
-      // resume slot. A `_markSupersede(true)` from disconnect / reset /
-      // abort bumps `_prepareGeneration` past our snapshot; in that
-      // case the user-visible truth is the supersede (which already
-      // cleared `_resumed = false` if it was the disconnect path), and
-      // re-stamping `_resumed = true` here would silently undo it.
-      // Leave the URL intact too — the next connect handles it.
-      if (decisive && resumeGen === this._prepareGeneration) {
-        this._resumed = true;
-        this._stripRedirectParamsFromUrl();
-      }
-      // Transient failure path: leave `_resumed = false` so the next
-      // trigger (`_connectRemote` after a reconnect, a fresh
-      // `connectedCallback` on page reload) picks the URL up again.
+      // forwards no `code` on the throw). The backstop is the same
+      // `_coreNotificationOf` that decides who reports the failure on
+      // `el.error`, so a remote-layer rejection never borrows a code another
+      // call published inside its window.
+      const codes = [Stripe._errorCodeOf(e), this._coreNotificationOf(e, sent)?.code];
+      // A URL nobody has vouched for is given up on any decisive code, or a
+      // forged one would be resumed forever. A transient failure keeps it, and
+      // the memory: the 3DS flow may have charged the card, and a new intent
+      // for the same cart would charge it twice. A payment known to be the
+      // customer's is given up only if this account does not have it: a refusal
+      // to resume says nothing about the charge.
+      const fromUrl = payment.fromUrl;
+      const over = fromUrl ? codes.some((c) => Stripe._isDecisiveResumeCode(c)) : codes.includes("resource_missing");
+      if (over) this._forgetPayment(payment.intentId);
+      if (over && fromUrl) this._consumeRedirect();
+      this._setErrorStateFromUnknown(e, sent);
+      return null;
     }
+    if (gen !== this._prepareGeneration) return null;
+    this._resuming = false;
+    if (payment.fromUrl) {
+      payment.fromUrl = false;
+      this._consumeRedirect();
+    }
+    const status = this.status;
+    payment.shown = status === "succeeded" || this._paymentPending();
+    this._noteOutcome(payment, status);
+    return status;
   }
 
   /** The string `code` a rejection carries, or `undefined`. */
@@ -3056,6 +3701,8 @@ export class Stripe extends HTMLElementCtor {
    * - Anything else is transient: the Core never reached a decision (the
    *   provider could not reach Stripe — a `StripeConnectionError` has no
    *   `code` — the cmd never reached the Core, a remote-layer failure).
+   * - So are the Stripe codes that mean "not now" (`STRIPE_TRANSIENT_CODES`:
+   *   a 429, an expired API key): the same URL works once that has passed.
    *
    * The test is the Stripe error-code taxonomy regex (`STRIPE_ERROR_CODE_RE`,
    * lower-case + `_` / `.`, ≤ 96 chars), which every code the Core's
@@ -3067,7 +3714,7 @@ export class Stripe extends HTMLElementCtor {
    * `WCB_REMOTE_SHELL_PENDING_LIMIT`) are upper-case and never match.
    */
   private static _isDecisiveResumeCode(code: unknown): boolean {
-    return typeof code === "string" && Stripe._STRIPE_ERROR_CODE_RE.test(code);
+    return typeof code === "string" && Stripe._STRIPE_ERROR_CODE_RE.test(code) && !STRIPE_TRANSIENT_CODES.has(code);
   }
 
   // --- Lifecycle ---
@@ -3082,11 +3729,9 @@ export class Stripe extends HTMLElementCtor {
       }
     }
     // Post-3DS page load: resume takes precedence over auto-prepare.
-    // `_maybeAutoPrepare` explicitly bails when `_isPostRedirect()` or
-    // `_resuming` is true, so a concurrent auto path would not create a
-    // second intent alongside the one we are rebuilding. Schedule the
-    // auto-prepare attempt unconditionally — if `_resumeFromRedirect`
-    // wins the race and sets `_resuming = true`, the auto path bails.
+    // `_maybeAutoPrepare` bails while `_resumeFromRedirect` is at work
+    // (`_recovery`), so it does not create a second intent alongside the one
+    // we are rebuilding.
     void this._resumeFromRedirect();
     this._maybeAutoPrepare();
   }
@@ -3248,7 +3893,7 @@ export class Stripe extends HTMLElementCtor {
 
   /**
    * Drop all state bound to the prior publishable key. Synchronous parts
-   * (Elements teardown, cache null-out, `_preparedMode`, `_clientSecret`)
+   * (Elements teardown, cache null-out, `_preparedMode`, `#clientSecret`)
    * run inline so `_maybeAutoPrepare` sees a clean slate on the very next
    * statement. The server-side orphan cancel is fire-and-forget — it uses
    * the Core's provider (secret key), which is independent of the
@@ -3274,8 +3919,15 @@ export class Stripe extends HTMLElementCtor {
     // until natural expiry. Read BEFORE `_teardownElements` because
     // teardown clears both `_preparedIntentId` and the local Elements
     // cache.
-    const orphanId = this._preparedIntentId ?? this.intentId;
-    this._teardownElements();  // clears Elements, _clientSecret, _preparedMode, _preparedIntentId
+    //
+    // An intent that was sent to Stripe is not an orphan (`_sentIntentId`):
+    // only the Core is put back to idle. Its submit is let go; one that still
+    // waits for a prepare goes on with the new key.
+    const orphanId = this._orphanIntentId();
+    const announce = this._preparedIntentId !== null && !orphanId ? this._releaseSubmit() : () => {};
+    // The payment stays: a new key is no request for another payment.
+    if (this.#payment) this.#payment.shown = false;
+    this._teardownElements();  // clears Elements, #clientSecret, _preparedMode, _preparedIntentId
     this._stripeJs = null;
     this._stripeJsKey = "";
     if (orphanId) {
@@ -3286,6 +3938,7 @@ export class Stripe extends HTMLElementCtor {
       // idle so the upcoming auto-prepare starts from a clean baseline.
       this._coreReset().catch((e: unknown) => { this._safeLog("reset", e); });
     }
+    announce();
   }
 
   /**
@@ -3298,11 +3951,12 @@ export class Stripe extends HTMLElementCtor {
    * is the exact failure finding #2 warns against.
    */
   private _warnIfConfigChangedAfterPrepare(field: string): void {
-    if (!this._preparedMode) return;
+    // A prepare in flight has already sent its mode and hint.
+    if (!this._preparedMode && !this._preparePromise) return;
     this.dispatchEvent(new CustomEvent("stripe-checkout:stale-config", {
       detail: {
         field,
-        message: `${field} changed after prepare() — call reset() to re-prepare with the new value.`,
+        message: `${field} changed after prepare() — call reset() and then prepare() to use the new value.`,
       },
       bubbles: true,
     }));
@@ -3358,6 +4012,11 @@ export class Stripe extends HTMLElementCtor {
     // subtree (memory leak + orphan Stripe iframe). Same user-abort
     // semantics as reset()/abort() — do NOT auto-retry.
     this._markSupersede(true);
+    // Read both before they are cleared below.
+    const preparePromise = this._preparePromise;
+    const orphanId = this._orphanIntentId();
+    const announce = this._releaseInFlight();
+    if (this.#payment) this.#payment.shown = false;
     this._teardownElements();
     // Treat `disconnectedCallback → connectedCallback` as a session
     // boundary for resume gating. The class JSDoc on `_resumed` claims
@@ -3375,7 +4034,7 @@ export class Stripe extends HTMLElementCtor {
     this._resumed = false;
     this._resuming = false;
     if (this._isRemote) {
-      this._disposeRemoteWithBestEffortReset();
+      this._disposeRemoteWithBestEffortReset(preparePromise, orphanId);
     } else {
       // Reset state on the attached Core, then drop our reference.
       // Keeping the reference would otherwise cause a re-mount followed
@@ -3426,5 +4085,6 @@ export class Stripe extends HTMLElementCtor {
       this._core = null;
       this._coreOriginalTarget = null;
     }
+    announce();
   }
 }

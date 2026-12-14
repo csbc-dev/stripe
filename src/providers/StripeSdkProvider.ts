@@ -58,6 +58,17 @@ export interface StripeSdkProviderIdempotencyContext {
 }
 
 export interface StripeSdkProviderOptions {
+  /**
+   * Idempotency key of one create call. It must be the same when that call is
+   * re-sent and different for every new attempt. Stripe answers a repeated key
+   * with its first response for at least 24 hours, so a key built only from
+   * the user and the cart hands a returning customer the intent that was
+   * canceled, or already paid, the last time (SPEC §6.3). A per-connection id
+   * plus a counter is enough; see the README.
+   *
+   * Return `undefined` to send no key. An empty string is refused: stripe-node
+   * drops it, and the call would silently lose its protection.
+   */
   buildIdempotencyKey?: (ctx: StripeSdkProviderIdempotencyContext) => string | undefined;
 }
 
@@ -222,13 +233,28 @@ export class StripeSdkProvider implements IStripeProvider {
           "[@csbc-dev/stripe] StripeSdkProvider constructed without "
           + "`buildIdempotencyKey`. Without an idempotency key, a network "
           + "retry during paymentIntents.create can result in duplicate "
-          + "PaymentIntents (and a duplicate authorization hold on the "
-          + "customer's card). Provide `new StripeSdkProvider(client, { "
-          + "buildIdempotencyKey: (ctx) => crypto.randomUUID() })` (or a "
-          + "request-correlated key) for production deployments.",
+          + "PaymentIntents. Provide a key that is new for every attempt, e.g. "
+          + "`let attempt = 0; new StripeSdkProvider(client, { buildIdempotencyKey: "
+          + "({ operation }) => `${operation}:${sessionId}:${attempt++}` })`. "
+          + "Do not build it from the user and cart alone: Stripe replays the "
+          + "first response for that key, canceled or paid intent included.",
         );
       }
     }
+  }
+
+  /**
+   * The app's key for one create call, or `undefined` for none. An empty (or
+   * non-string) key is a bug in the app's function and is refused here:
+   * stripe-node treats `""` as "no key" and would send the call without one.
+   */
+  private _idempotencyKey(ctx: StripeSdkProviderIdempotencyContext): string | undefined {
+    const key: unknown = this._buildIdempotencyKey?.(ctx);
+    if (key === undefined) return undefined;
+    if (typeof key !== "string" || key === "") {
+      raiseError("buildIdempotencyKey must return a non-empty string, or undefined for no key.");
+    }
+    return key as string;
   }
 
   async createPaymentIntent(opts: PaymentIntentOptions): Promise<IntentCreationResult> {
@@ -302,18 +328,13 @@ export class StripeSdkProvider implements IStripeProvider {
     if (params.automatic_payment_methods === undefined && params.payment_method_types === undefined) {
       params.automatic_payment_methods = { enabled: true };
     }
-    const idempotencyKey = this._buildIdempotencyKey?.({
+    const idempotencyKey = this._idempotencyKey({
       operation: "createPaymentIntent",
       mode: "payment",
       options: opts,
     });
     const result = await this._client.paymentIntents.create(
       params,
-      // Forward when the builder returned a string (including ""). A
-      // truthiness check would silently drop an empty-string key, turning
-      // a buggy builder into a hard-to-debug no-op. Stripe will reject
-      // empty keys with a clear API-side error, which is better than
-      // silent degradation to non-idempotent behavior.
       idempotencyKey !== undefined ? { idempotencyKey } : undefined,
     );
     const id = typeof result.id === "string" ? result.id : "";
@@ -376,18 +397,13 @@ export class StripeSdkProvider implements IStripeProvider {
     if (params.automatic_payment_methods === undefined && params.payment_method_types === undefined) {
       params.automatic_payment_methods = { enabled: true };
     }
-    const idempotencyKey = this._buildIdempotencyKey?.({
+    const idempotencyKey = this._idempotencyKey({
       operation: "createSetupIntent",
       mode: "setup",
       options: opts,
     });
     const result = await this._client.setupIntents.create(
       params,
-      // Forward when the builder returned a string (including ""). A
-      // truthiness check would silently drop an empty-string key, turning
-      // a buggy builder into a hard-to-debug no-op. Stripe will reject
-      // empty keys with a clear API-side error, which is better than
-      // silent degradation to non-idempotent behavior.
       idempotencyKey !== undefined ? { idempotencyKey } : undefined,
     );
     const id = typeof result.id === "string" ? result.id : "";

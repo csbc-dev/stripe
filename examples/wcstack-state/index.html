@@ -274,7 +274,8 @@
           get isRequiresAction() { return this.status === "requires_action"; },
           get isSucceeded() { return this.status === "succeeded"; },
           get isFailed() { return this.status === "failed"; },
-          get canPay() { return this.status === "collecting" && !this.loading; },
+          // `failed` too: a declined card can be retried in the same form.
+          get canPay() { return (this.status === "collecting" || this.status === "failed") && !this.loading; },
           get payLabel() { return this.mode === "setup" ? "Save card" : "Pay"; },
 
           get amountLabel() {
@@ -303,13 +304,19 @@
           pay() {
             if (this.canPay) document.querySelector("stripe-checkout").submit();
           },
+          // reset() clears the form and does not prepare again on its own;
+          // prepare() shows a new one. A failure is on `error` already.
           resetCheckout() {
-            document.querySelector("stripe-checkout").reset();
+            const el = document.querySelector("stripe-checkout");
+            el.reset();
+            el.prepare().catch(() => {});
           },
           setMode(e) {
-            // Switching mode needs a clean slate; the element re-prepares.
-            document.querySelector("stripe-checkout").reset();
+            // The form of the old mode cannot be reused. Set the mode on the
+            // element before preparing; the binding then writes the same value.
+            document.querySelector("stripe-checkout").mode = e.target.value;
             this.mode = e.target.value;
+            this.resetCheckout();
           },
         };
       </script>

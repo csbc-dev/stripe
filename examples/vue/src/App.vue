@@ -5,6 +5,8 @@ import type { WcsStripeValues, StripeAmount } from "@csbc-dev/stripe";
 import { PUBLISHABLE_KEY, IS_MOCK } from "./stripe-setup";
 
 type StripeCheckoutEl = HTMLElement & {
+  mode: "payment" | "setup";
+  prepare(): Promise<void>;
   submit(): Promise<void>;
   reset(): void;
   abort(): Promise<void>;
@@ -26,7 +28,8 @@ const { ref: el, values } = useWcBindable<StripeCheckoutEl, WcsStripeValues>({
   trigger: false,
 });
 
-const canPay = computed(() => values.status === "collecting" && !values.loading);
+// `failed` too: a declined card can be retried in the same form.
+const canPay = computed(() => (values.status === "collecting" || values.status === "failed") && !values.loading);
 
 function formatAmount(a: StripeAmount | null): string {
   if (!a) return "—";
@@ -43,13 +46,18 @@ function formatAmount(a: StripeAmount | null): string {
 function pay() {
   void el.value?.submit();
 }
+// reset() clears the form and does not prepare again on its own; prepare()
+// shows a new one. A failure is on `values.error` already.
 function reset() {
   el.value?.reset();
+  el.value?.prepare().catch(() => {});
 }
 function switchMode(next: "payment" | "setup") {
-  // Switching mode needs a clean slate; the element then auto-prepares the new mode.
-  el.value?.reset();
+  // The form of the old mode cannot be reused. Set the mode on the element
+  // before preparing; Vue then renders the same value.
+  if (el.value) el.value.mode = next;
   mode.value = next;
+  reset();
 }
 </script>
 

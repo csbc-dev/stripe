@@ -159,9 +159,16 @@
     el.addEventListener("stripe-checkout:status-changed", (e) => statusEvents.push(e.detail));
     el.addEventListener("stripe-checkout:element-ready", () => { elementReadyCount++; });
     document.body.appendChild(el);
+    // `scenario=move`: re-parented in the tick it was added, as a portal or a
+    // sortable list does.
+    if (scenario === "move") {
+      const box = document.createElement("section");
+      document.body.appendChild(box);
+      box.appendChild(el);
+    }
 
     try {
-      if (scenario === "submit") {
+      if (scenario === "submit" || scenario === "move") {
         await waitFor(() => el.status === "collecting" || el.error != null);
         if (el.error) throw new Error(el.error.message ?? "prepare failed");
         await el.submit();

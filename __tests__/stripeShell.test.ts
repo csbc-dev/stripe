@@ -435,15 +435,10 @@ describe("<stripe-checkout> Shell", () => {
       el = createEl({ mode: "payment", "publishable-key": "pk_test_123" });
       el.attachLocalCore(core);
       const original = provider.createPaymentIntent.bind(provider);
-      // Use a Stripe-shaped error so the sanitizer's allowlist forwards
-      // the message verbatim. A plain `new Error("stripe down")` would
-      // collapse to "Payment failed." per SPEC §9.3 — covered by
-      // stripeCore.test.ts's "redacts the message of a non-Stripe error"
-      // suite — and the wedge-check below does not depend on the message.
       provider.createPaymentIntent = async () => {
         throw Object.assign(new Error("stripe down"), { type: "StripeAPIError" });
       };
-      await expect(el.prepare()).rejects.toThrow(/stripe down/);
+      await expect(el.prepare()).rejects.toThrow("Payment failed.");
       provider.createPaymentIntent = original;
       await el.prepare();
       expect(fakes.mountCalls).toHaveLength(1);
@@ -843,7 +838,7 @@ describe("<stripe-checkout> Shell", () => {
 
     it("surfaces confirm error and reports failure to Core", async () => {
       await el.prepare();
-      fakes.setConfirmResult({ error: { code: "card_declined", message: "Declined." } });
+      fakes.setConfirmResult({ error: { type: "card_error", code: "card_declined", message: "Declined." } });
       await el.submit();
       expect(el.status).toBe("failed");
       expect(el.error?.code).toBe("card_declined");
@@ -895,6 +890,9 @@ describe("<stripe-checkout> Shell", () => {
           decline_code: "NOT-A-TAXONOMY-TOKEN!",
           type: "Card_Error",  // PascalCase variant that the regex deliberately rejects
           message: "Declined.",
+          // Stripe's word that nothing was charged (a `type` like the one
+          // above would not count as one).
+          payment_intent: { id: "pi_shell", status: "requires_payment_method" },
         },
       });
       await el.submit();
@@ -1650,9 +1648,7 @@ describe("<stripe-checkout> Shell", () => {
       };
 
       (el as unknown as { _proxy: unknown })._proxy = proxy;
-      (el as unknown as { _remoteValues: Record<string, unknown> })._remoteValues = {
-        intentId: "pi_orphan_disconnect",
-      };
+      (el as unknown as { _preparedIntentId: string })._preparedIntentId = "pi_orphan_disconnect";
       (el as unknown as { _unbind: (() => void) | null })._unbind = () => {};
       (el as unknown as { _ws: { close: () => void } | null })._ws = { close: () => {} };
 
@@ -2121,6 +2117,8 @@ describe("<stripe-checkout> Shell", () => {
       fakes.stripeJs.confirmPayment = (async () => {
         throw new Error("confirm blew");
       }) as typeof fakes.stripeJs.confirmPayment;
+      // The throw says nothing about the charge; Stripe says there was none.
+      freshProvider.retrieveResult = { id: "pi_shell", status: "requires_payment_method", mode: "payment" };
 
       el = createEl({ mode: "payment" });
       const shellProxy = new RemoteShellProxy(freshCore, server);
@@ -2177,6 +2175,7 @@ describe("<stripe-checkout> Shell", () => {
 
       fakes.setConfirmResult({
         error: {
+          type: "card_error",
           code: "card_declined",
           message: "Declined.",
         },
@@ -2244,11 +2243,15 @@ describe("<stripe-checkout> Shell", () => {
         const amountEventsBefore = events.amount.length;
         const pmEventsBefore = events.paymentMethod.length;
 
-        // Simulate transport failure path — `_resetRemoteBusyState` is
+        // Simulate transport failure path — `_announceDisconnected` is
         // the Shell's contract entry point for "connection is gone,
         // surface state is stale". `_initRemote`'s onFail calls it
-        // before `_disposeRemote`.
-        (el as unknown as { _resetRemoteBusyState: () => void })._resetRemoteBusyState();
+        // after `_disposeRemote`, with what the connection last reported.
+        const shell = el as unknown as {
+          _remoteValues: Record<string, unknown>;
+          _announceDisconnected: (values: Record<string, unknown>, stillDisconnected: () => boolean) => void;
+        };
+        shell._announceDisconnected(shell._remoteValues, () => true);
 
         // Null transitions must have been dispatched for each bindable
         // that had a non-null value.
@@ -2437,6 +2440,12 @@ describe("<stripe-checkout> Shell", () => {
         };
       }
 
+      /** The result the Shell reported: the last report, after the `confirming` notice. */
+      function lastReport(sent: ClientMessage[]): unknown {
+        const reports = sent.filter(m => m.type === "cmd" && (m as { name: string }).name === "reportConfirmation");
+        return (reports.at(-1) as { args: unknown[] }).args[0];
+      }
+
       function cmdArgs(sent: ClientMessage[], name: string): unknown[] {
         const cmd = sent.find((m) => m.type === "cmd" && m.name === name);
         if (!cmd || cmd.type !== "cmd") throw new Error(`no ${name} cmd was sent`);
@@ -2523,7 +2532,7 @@ describe("<stripe-checkout> Shell", () => {
           await el.submit();
           await flushTransport(4);
 
-          const [report] = cmdArgs(sent, "reportConfirmation") as [Record<string, unknown>];
+          const report = lastReport(sent) as Record<string, unknown>;
           expect(report).toEqual({ intentId: "pi_shell", outcome: "succeeded" });
           expect("paymentMethod" in report).toBe(false);
 
@@ -2553,7 +2562,7 @@ describe("<stripe-checkout> Shell", () => {
           await el.submit();
           await flushTransport(4);
 
-          const [report] = cmdArgs(sent, "reportConfirmation") as [{ outcome: string; error: Record<string, unknown> }];
+          const report = lastReport(sent) as { outcome: string; error: Record<string, unknown> };
           expect(report.outcome).toBe("failed");
           expect(Object.keys(report.error)).toEqual(["code", "type", "message"]);
 
@@ -2587,7 +2596,7 @@ describe("<stripe-checkout> Shell", () => {
           await el.submit();
           await flushTransport(4);
 
-          const [report] = cmdArgs(sent, "reportConfirmation") as [{ error: Record<string, unknown> }];
+          const report = lastReport(sent) as { error: Record<string, unknown> };
           expect(Object.keys(report.error)).toEqual(["code", "type", "message"]);
           expect(core.status).toBe("failed");
           expect(core.error).toEqual({ code: "card_declined", type: "card_error", message: "Declined." });
@@ -2615,10 +2624,10 @@ describe("<stripe-checkout> Shell", () => {
           el._connectRemote(client);
           await flushTransport(2);
           el.setAttribute("publishable-key", "pk_test_provider_fail");
-          await expect(el.prepare()).rejects.toThrow(/Could not connect to Stripe/);
+          await expect(el.prepare()).rejects.toThrow("Payment failed.");
           await flushTransport(2);
 
-          const expected = { type: "StripeConnectionError", message: "Could not connect to Stripe." };
+          const expected = { type: "StripeConnectionError", message: "Payment failed." };
           expect(core.error).toEqual(expected);
           expect(Object.keys(core.error!)).toEqual(["type", "message"]);
           expect(el.error).toEqual(expected);
@@ -2708,7 +2717,7 @@ describe("<stripe-checkout> Shell", () => {
             await el.submit();
             await flushTransport(4);
 
-            const [report] = cmdArgs(sent, "reportConfirmation") as [{ outcome: string; error: Record<string, unknown> }];
+            const report = lastReport(sent) as { outcome: string; error: Record<string, unknown> };
             expect(report.outcome).toBe("failed");
             expect(report.error.message).toBe(message);
             const expected = { code: "card_declined", type: "card_error", message };
@@ -2742,7 +2751,7 @@ describe("<stripe-checkout> Shell", () => {
             await el.submit();
             await flushTransport(4);
 
-            const [report] = cmdArgs(sent, "reportConfirmation") as [Record<string, unknown>];
+            const report = lastReport(sent) as Record<string, unknown>;
             expect(report).toEqual({ intentId: "pi_shell", outcome: "succeeded" });
             expect(core.status).toBe("succeeded");
             expect(provider.retrieveCalls).toEqual([{ mode: "payment", id: "pi_shell" }]);
@@ -2759,7 +2768,7 @@ describe("<stripe-checkout> Shell", () => {
           throw Object.assign(new Error("Could not connect to Stripe."), { type: "StripeConnectionError" });
         };
         await core.requestIntent({ mode: "payment", hint: {} }).catch(() => { /* expected */ });
-        expect(core.error).toEqual({ type: "StripeConnectionError", message: "Could not connect to Stripe." });
+        expect(core.error).toEqual({ type: "StripeConnectionError", message: "Payment failed." });
 
         el = createEl({ mode: "payment" }); // no key → no auto-prepare
         const { client, server } = createRecordingTransportPair();
@@ -2768,7 +2777,7 @@ describe("<stripe-checkout> Shell", () => {
         try {
           el._connectRemote(client);
           await flushTransport(2);
-          expect(el.error).toEqual({ type: "StripeConnectionError", message: "Could not connect to Stripe." });
+          expect(el.error).toEqual({ type: "StripeConnectionError", message: "Payment failed." });
           expect(messages).toEqual([]);
         } finally {
           shellProxy.dispose();
@@ -3225,7 +3234,7 @@ describe("<stripe-checkout> Shell", () => {
           provider.retrieveIntent = async () => { throw stripeReject(); };
         },
         expected: "consumed",
-        error: { code: "resource_missing", type: "invalid_request_error", message: `No such payment_intent: ${INTENT}` },
+        error: { code: "resource_missing", type: "invalid_request_error", message: "Payment failed." },
       },
       {
         name: "provider could not reach Stripe (StripeConnectionError, no code)",
@@ -3235,7 +3244,7 @@ describe("<stripe-checkout> Shell", () => {
           };
         },
         expected: "kept",
-        error: { type: "StripeConnectionError", message: "Could not connect to Stripe." },
+        error: { type: "StripeConnectionError", message: "Payment failed." },
       },
       {
         name: "plain network error (no code, no Stripe shape)",
@@ -3272,7 +3281,7 @@ describe("<stripe-checkout> Shell", () => {
         expected: "consumed",
         // The throw carries `code` + `message` only (no `type`): the Core
         // skipped `_setError` because its generation moved on.
-        error: { code: "resource_missing", message: `No such payment_intent: ${INTENT}` },
+        error: { code: "resource_missing", message: "Payment failed." },
       },
       {
         name: "no code and the Core published nothing (superseded mid-retrieve)",
@@ -3534,7 +3543,7 @@ describe("<stripe-checkout> Shell", () => {
       try {
         el._connectRemote(first.client);
         await flushTransport(8);
-        expect(el.error).toEqual({ type: "StripeConnectionError", message: "Could not connect to Stripe." });
+        expect(el.error).toEqual({ type: "StripeConnectionError", message: "Payment failed." });
         expect((el as unknown as { _resumed: boolean })._resumed).toBe(false);
         expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(true);
       } finally {
@@ -3583,7 +3592,7 @@ describe("<stripe-checkout> Shell", () => {
       try {
         el._connectRemote(pair.client);
         await flushTransport(8);
-        expect(el.error).toEqual({ code: "resource_missing", type: "invalid_request_error", message: `No such payment_intent: ${INTENT}` });
+        expect(el.error).toEqual({ code: "resource_missing", type: "invalid_request_error", message: "Payment failed." });
         expect((el as unknown as { _resumed: boolean })._resumed).toBe(true);
         expect(new URLSearchParams(globalThis.location.search).has("payment_intent")).toBe(false);
       } finally {
@@ -4234,7 +4243,7 @@ describe("<stripe-checkout> Shell", () => {
           const expected = {
             code: "payment_intent_unexpected_state",
             type: "invalid_request_error",
-            message: "This PaymentIntent's status is succeeded, so it cannot be canceled.",
+            message: "Payment failed.",
           };
           expect(el.error).toEqual(expected);
           expect(reportsSince(events, mark)).toEqual([expected]);

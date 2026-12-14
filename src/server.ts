@@ -35,5 +35,5 @@ export type {
   // Shell, and exposing it under `/server` would imply parity that
   // does not hold (the Shell entry is the canonical surface for
   // browser-side bindables).
-  UnknownStatusDetail,
+  UnknownStatusDetail, ServerErrorDetail,
 } from "./types.js";
