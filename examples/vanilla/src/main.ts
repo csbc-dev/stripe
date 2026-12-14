@@ -11,6 +11,7 @@ import type {
 import "./style.css";
 
 type StripeCheckoutEl = HTMLElement & {
+  prepare(): Promise<void>;
   submit(): Promise<void>;
   reset(): void;
   abort(): Promise<void>;
@@ -50,7 +51,8 @@ function formatAmount(a: StripeAmount | null): string {
 }
 
 function refreshPayButton(): void {
-  payBtn.disabled = !(status === "collecting" && !loading);
+  // `failed` too: a declined card can be retried in the same form.
+  payBtn.disabled = !((status === "collecting" || status === "failed") && !loading);
 }
 
 // bind() reads each output property's current value synchronously, then
@@ -103,14 +105,20 @@ el.setAttribute("publishable-key", PUBLISHABLE_KEY);
 payBtn.addEventListener("click", () => {
   void el.submit();
 });
-resetBtn.addEventListener("click", () => el.reset());
+// reset() clears the form and does not prepare again on its own; prepare() shows
+// a new one. A failure is on `el.error` already.
+function startOver(): void {
+  el.reset();
+  el.prepare().catch(() => {});
+}
+resetBtn.addEventListener("click", startOver);
 
 document.querySelectorAll<HTMLInputElement>('input[name="mode"]').forEach((radio) => {
   radio.addEventListener("change", () => {
     if (!radio.checked) return;
     payBtn.textContent = radio.value === "setup" ? "Save card" : "Pay";
-    el.reset(); // clean slate before switching mode; the element re-prepares.
     el.setAttribute("mode", radio.value);
+    startOver(); // the form of the old mode cannot be reused
   });
 });
 

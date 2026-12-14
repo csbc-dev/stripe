@@ -4,6 +4,8 @@ import type { WcsStripeValues, StripeAmount } from "@csbc-dev/stripe";
 import { PUBLISHABLE_KEY, IS_MOCK } from "./stripe-setup";
 
 type StripeCheckoutEl = HTMLElement & {
+  mode: "payment" | "setup";
+  prepare(): Promise<void>;
   submit(): Promise<void>;
   reset(): void;
   abort(): Promise<void>;
@@ -53,16 +55,23 @@ export function App() {
   const pay = useCallback(() => {
     void elRef.current?.submit();
   }, []);
-  const reset = useCallback(() => elRef.current?.reset(), []);
-
-  const switchMode = useCallback((next: "payment" | "setup") => {
-    // Switching mode needs a clean slate (reset tears down Elements + the
-    // active intent); the element then auto-prepares the new mode.
+  // reset() clears the form and does not prepare again on its own; prepare()
+  // shows a new one. A failure is on `values.error` already.
+  const reset = useCallback(() => {
     elRef.current?.reset();
-    setMode(next);
+    elRef.current?.prepare().catch(() => {});
   }, []);
 
-  const canPay = values.status === "collecting" && !values.loading;
+  const switchMode = useCallback((next: "payment" | "setup") => {
+    // The form of the old mode cannot be reused. Set the mode on the element
+    // before preparing; React then renders the same value.
+    if (elRef.current) elRef.current.mode = next;
+    setMode(next);
+    reset();
+  }, [reset]);
+
+  // `failed` too: a declined card can be retried in the same form.
+  const canPay = (values.status === "collecting" || values.status === "failed") && !values.loading;
 
   return (
     <main>

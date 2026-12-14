@@ -113,7 +113,7 @@ stripe listen --forward-to localhost:8787/webhooks/stripe
 # copy the printed whsec_... into server/.env as STRIPE_WEBHOOK_SECRET
 ```
 
-The webhook fan-out in [`server/src/index.ts`](./server/src/index.ts) is **example-grade** (delivers to every live Core; each dedups by `event.id`). Production multi-tenant servers must route by `intentId` to the owning session and add durable, DB-backed idempotency — see [`../README.md`](../README.md#security--your-responsibilities) and [`../SPEC.md`](../SPEC.md) §6.2 / §9.
+The webhook fan-out in [`server/src/index.ts`](./server/src/index.ts) has one process-wide Core that verifies events and runs the fulfillment handler, so a payment is handled even when its customer has left the page; the per-connection Cores get the event only to update the display. That second part is **example-grade** (it goes to every live Core). Production multi-tenant servers must route it by intent id to the owning session and add durable, DB-backed idempotency — see [`../README.md`](../README.md#security--your-responsibilities) and [`../SPEC.md`](../SPEC.md) §6.2 / §9.
 
 ## Version pinning
 

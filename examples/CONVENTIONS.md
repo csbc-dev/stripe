@@ -216,11 +216,14 @@ These keep the demos small; production must replace them:
   order total from the DB keyed by the authenticated user. The browser's
   `amount-value` hint stays advisory either way (CSBC: "the server decides the
   amount").
-- **The webhook fan-out is example-grade.** `server/src/index.ts` delivers each
-  verified event to *every* live Core (each dedups by `event.id`); the handler
-  just logs. A real multi-tenant server routes by `intentId` to the owning
-  session, reconciles the order (mark paid, fulfill, receipt), and is
-  **idempotent on `event.id`** with durable storage. Verification always runs
+- **The webhook fan-out is example-grade.** One process-wide Core
+  (`createWebhookCore`) verifies each event, runs the fulfillment handler and
+  decides the response; the handler just logs. The event then goes to *every*
+  live per-connection Core so the matching checkout updates its display. Keep
+  that split in a real server (the customer may be gone when the event arrives),
+  but route the display part by intent id to the owning session, reconcile the
+  order (mark paid, fulfill, receipt), and be **idempotent on `event.id`** with
+  durable storage. Verification always runs
   against the **raw, byte-for-byte** body — never a re-serialized JSON body.
 
 ## 9. Adding a new example

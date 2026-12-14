@@ -24,7 +24,10 @@ export class MockStripeProvider implements IStripeProvider {
     const intentId = `pi_mock_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     return {
       intentId,
-      clientSecret: `${intentId}_secret_${randomUUID().slice(0, 8)}`,
+      // Derived from the id, so `retrieveIntent` on another connection's
+      // provider returns the same secret: a re-mounted element resumes the
+      // payment it was confirming with it.
+      clientSecret: `${intentId}_secret_mock`,
       mode: "payment",
       amount: { value: opts.amount, currency: opts.currency },
     };
@@ -34,7 +37,7 @@ export class MockStripeProvider implements IStripeProvider {
     const intentId = `seti_mock_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     return {
       intentId,
-      clientSecret: `${intentId}_secret_${randomUUID().slice(0, 8)}`,
+      clientSecret: `${intentId}_secret_mock`,
       mode: "setup",
     };
   }
@@ -46,8 +49,6 @@ export class MockStripeProvider implements IStripeProvider {
       mode,
       amount: mode === "payment" ? { value: 1980, currency: "jpy" } : undefined,
       paymentMethod: { id: "pm_mock_card", brand: "visa", last4: "4242" },
-      // Resume is not exercised in the mock happy-path (no 3DS redirect); this
-      // value would only matter for a post-redirect `resumeIntent` compare.
       clientSecret: `${id}_secret_mock`,
     };
   }
