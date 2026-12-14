@@ -632,8 +632,8 @@ describe("StripeCore", () => {
         if (calls === 1) throw cancelErr;
       };
 
-      await expect(c.cancelIntent("seti_123")).rejects.toThrow(/Connection to api\.stripe\.com/);
-      expect(c.error?.message).toMatch(/Connection to api\.stripe\.com/);
+      await expect(c.cancelIntent("seti_123")).rejects.toThrow("Payment failed.");
+      expect(c.error).toEqual({ type: "StripeConnectionError", message: "Payment failed." });
       expect(c.intentId).toBe("seti_123");
       expect(c.status).toBe("collecting");
 
@@ -684,10 +684,9 @@ describe("StripeCore", () => {
 
     it("preserves _activeIntent when provider cancel fails so retry is still possible", async () => {
       await core.requestIntent({ mode: "payment", hint: {} });
-      // stripe-node wraps transport failures as `StripeConnectionError` —
-      // the sanitizer recognizes that shape and surfaces the message.
-      // (A plain `new Error("network down")` would now collapse to the
-      // generic "Payment failed." by design — see SPEC §9.3.)
+      // stripe-node wraps transport failures as `StripeConnectionError`. Its
+      // message is about the server's request, not for the payer, so only the
+      // type reaches the browser (SPEC §6.3.1).
       const cancelErr = Object.assign(new Error("Connection to api.stripe.com lost."), {
         type: "StripeConnectionError",
       });
@@ -698,11 +697,11 @@ describe("StripeCore", () => {
         if (calls === 1) throw cancelErr;
       };
 
-      await expect(core.cancelIntent("pi_123")).rejects.toThrow(/Connection to api\.stripe\.com/);
+      await expect(core.cancelIntent("pi_123")).rejects.toThrow("Payment failed.");
       // The error must be surfaced, but state is otherwise intact — the
       // intent still exists at Stripe, so dropping ownership would make
       // subsequent reports/webhooks silently unroutable.
-      expect(core.error?.message).toMatch(/Connection to api\.stripe\.com/);
+      expect(core.error).toEqual({ type: "StripeConnectionError", message: "Payment failed." });
       expect(core.intentId).toBe("pi_123");
       expect(core.status).toBe("collecting");
 
@@ -1976,7 +1975,9 @@ describe("StripeCore", () => {
         expect(internals(c)._inflightWebhookWaiters.size).toBe(0);
       }
 
-      it("during the fold's retrieve await: the delivery and its waiting duplicate reject, no handler runs, and the fold changes nothing", async () => {
+      it("while the brand / last4 lookup hangs: the handlers run and the delivery resolves without it, and a dispose drops the late card", async () => {
+        // The fold used to await the lookup before the first handler, so a
+        // display-only call to Stripe held back fulfillment.
         await core.requestIntent({ mode: "payment", hint: {} });
         let releaseRetrieve!: (v: StripeIntentView) => void;
         provider.retrieveIntent = () => new Promise<StripeIntentView>((resolve) => { releaseRetrieve = resolve; });
@@ -1984,7 +1985,7 @@ describe("StripeCore", () => {
         const nonFatal = countingHandler();
         core.registerWebhookHandler("payment_intent.succeeded", fatal.handler, { fatal: true });
         core.registerWebhookHandler("payment_intent.succeeded", nonFatal.handler, { fatal: false });
-        // No payment_method on the event, so the fold awaits retrieveIntent.
+        // No payment_method on the event, so the fold starts a lookup.
         provider.webhookEvent = {
           id: "evt_dispose_fold",
           type: "payment_intent.succeeded",
@@ -1992,28 +1993,20 @@ describe("StripeCore", () => {
           data: { object: { id: "pi_123", status: "succeeded" } },
         };
 
-        const first = track(core.handleWebhook("raw", "sig"));
-        await flush();
-        const dup = track(core.handleWebhook("raw", "sig"));
-        await flush();
-        expect(internals(core)._seenWebhookIds.has("evt_dispose_fold")).toBe(true);
-        expect(internals(core)._inflightWebhooks.size).toBe(1);
-        expect(internals(core)._inflightWebhookWaiters.size).toBe(1);
+        await core.handleWebhook("raw", "sig");
+        expect(fatal.calls).toBe(1);
+        expect(nonFatal.calls).toBe(1);
+        expect(core.status).toBe("succeeded");
+        expect(core.paymentMethod).toBeNull();
 
         core.dispose();
-        await expect(dup.promise).rejects.toThrow(DISPOSED);
-        expect(first.settled).toBe(false);
-
         releaseRetrieve({
           id: "pi_123",
           status: "succeeded",
           mode: "payment",
           paymentMethod: { id: "pm_late", brand: "visa", last4: "0001" },
         });
-        await expect(first.promise).rejects.toThrow(DISPOSED);
-        expect(fatal.calls).toBe(0);
-        expect(nonFatal.calls).toBe(0);
-        expect(core.status).toBe("collecting");
+        await flush();
         expect(core.paymentMethod).toBeNull();
         expectNothingLeft(core);
       });
@@ -2319,16 +2312,11 @@ describe("StripeCore", () => {
       await expect(core.handleWebhook("{}", "sig")).rejects.toThrow(/disposed/);
     });
 
-    it("dispose during _foldWebhookIntoState's retrieve await drops the fold (regression: post-dispose dispatch race)", async () => {
-      // Regression for the webhook-fold dispose race
-      // ([src/core/StripeCore.ts:_foldWebhookIntoState]):
-      // `handleWebhook` calls `_foldWebhookIntoState` which awaits
-      // `provider.retrieveIntent`. If `dispose()` fires DURING that
-      // await — e.g. a sibling handler in the same chain disposed
-      // the Core — the post-await dispatch path would try to call
-      // `_setStatus` / `_setPaymentMethod` on the now-released
-      // target AND reach into a nulled `_provider`. The fix re-checks
-      // `this._disposed` after the await and bails.
+    it("dispose during the brand / last4 lookup drops the late card (regression: post-dispose dispatch race)", async () => {
+      // A succeeded webhook without the card starts `_fillPaymentMethod`,
+      // which awaits `provider.retrieveIntent`. If `dispose()` runs during
+      // that await, the continuation must not set `paymentMethod` on a Core
+      // whose target the Shell no longer holds.
       core.registerIntentBuilder(() => ({ mode: "payment", amount: 1000, currency: "usd" }));
       await core.requestIntent({ mode: "payment", hint: {} });
 
@@ -2338,8 +2326,7 @@ describe("StripeCore", () => {
         releaseRetrieve = resolve;
       });
 
-      // Webhook event that triggers the succeeded-branch retrieve
-      // fallback (paymentMethod absent, so the fold calls retrieve).
+      // Webhook event that triggers the lookup (no paymentMethod on it).
       provider.webhookEvent = {
         id: "evt_dispose_race",
         type: "payment_intent.succeeded",
@@ -2348,24 +2335,24 @@ describe("StripeCore", () => {
       };
 
       const handlePromise = core.handleWebhook("raw", "sig");
-      // Let the synchronous prefix run until the fold's await blocks.
+      // The delivery does not wait for the lookup.
       await new Promise(r => setTimeout(r, 0));
 
       // Dispose mid-flight.
       core.dispose();
 
-      // Resolve the retrieve. Without the dispose guard, the fold's
-      // continuation would call `_setPaymentMethod(view.paymentMethod)`
-      // on the released target. With the guard it short-circuits.
+      // Resolve the retrieve. Without the dispose guard, the continuation
+      // would call `_setPaymentMethod(view.paymentMethod)` on the released
+      // target. With the guard it short-circuits.
       releaseRetrieve({
         id: "pi_123",
         status: "succeeded",
         mode: "payment",
         paymentMethod: { id: "pm_late", brand: "visa", last4: "0001" },
       });
-      // handleWebhook's own _disposed guard at entry ran before dispose; the
-      // delivery rejects once the fold returns, so the route answers 500.
-      await expect(handlePromise).rejects.toThrow(/StripeCore has been disposed/);
+      // The outcome was decided before the dispose.
+      await expect(handlePromise).resolves.toBeUndefined();
+      await new Promise(r => setTimeout(r, 0));
 
       // Critical: dispose drops _activeIntent, so the late paymentMethod
       // must NOT land on observable state. Reading post-dispose `error` /
@@ -2596,7 +2583,7 @@ describe("StripeCore", () => {
     it("rebuilds _activeIntent when clientSecret matches the retrieved intent", async () => {
       provider.retrieveResult = {
         id: "pi_resume_1",
-        status: "succeeded",
+        status: "processing",
         mode: "payment",
         amount: { value: 2500, currency: "usd" },
         paymentMethod: { id: "pm_x", brand: "visa", last4: "9999" },
@@ -2604,7 +2591,7 @@ describe("StripeCore", () => {
       };
       await core.resumeIntent("pi_resume_1", "payment", "pi_resume_1_secret_yyy");
       expect(provider.retrieveCalls).toEqual([{ mode: "payment", id: "pi_resume_1" }]);
-      expect(core.status).toBe("succeeded");
+      expect(core.status).toBe("processing");
       expect(core.intentId).toBe("pi_resume_1");
       expect(core.amount).toEqual({ value: 2500, currency: "usd" });
       expect(core.paymentMethod).toEqual({ id: "pm_x", brand: "visa", last4: "9999" });
@@ -3436,9 +3423,11 @@ describe("StripeCore", () => {
       expect(core.error).toBeNull();
     });
 
-    it("resumeIntent: a superseded resume that gets no view stays silent, like any superseded resume", async () => {
+    it("resumeIntent: a superseded resume that gets no view rejects without a code and changes nothing, like any superseded resume", async () => {
       provider.retrieveIntent = async () => { core.reset(); return null as unknown as StripeIntentView; };
-      await expect(core.resumeIntent("pi_resume_sup", "payment", "pi_resume_sup_secret_ok")).resolves.toBeUndefined();
+      const err = await core.resumeIntent("pi_resume_sup", "payment", "pi_resume_sup_secret_ok").catch((e: unknown) => e as Error & { code?: string });
+      expect((err as Error).message).toBe("[@csbc-dev/stripe] resumeIntent superseded.");
+      expect((err as { code?: string }).code).toBeUndefined();
       expect(core.status).toBe("idle");
       expect(core.loading).toBe(false);
       expect(core.error).toBeNull();

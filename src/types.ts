@@ -236,15 +236,34 @@ export interface IntentCreationResult {
  * lets the Core observe terminal states even if the webhook has not yet
  * arrived (webhooks may lag seconds to minutes behind the client).
  *
+ * `confirming` is not an outcome yet: the Shell sends it right before it calls
+ * `stripe.confirmPayment` / `confirmSetup`, so `status` is `processing` while
+ * the confirmation is in flight (SPEC §4). It triggers no provider call.
+ *
  * `error` is provided when Stripe returns an error from confirmation —
  * re-sanitized by the Shell before crossing the wire so we do not leak raw
  * SDK internals.
  */
 export interface ConfirmationReport {
   intentId: string;
-  outcome: "succeeded" | "requires_action" | "processing" | "failed";
+  outcome: "confirming" | "succeeded" | "requires_action" | "processing" | "failed";
   paymentMethod?: StripePaymentMethod;
   error?: StripeError;
+}
+
+/**
+ * Detail of `stripe-checkout:server-error`, dispatched on the Core's target
+ * when the app's `IntentBuilder` or a provider call fails. The browser only
+ * ever sees the sanitized `error`; this carries the original exception so an
+ * operator can log it server-side (SPEC §7.4). Same observation point as
+ * `stripe-checkout:authorizer-error`.
+ */
+export interface ServerErrorDetail {
+  operation: "buildIntent" | "createIntent" | "retrieveIntent" | "cancelIntent";
+  error: unknown;
+  mode: StripeMode;
+  /** `null` while no intent exists yet (`buildIntent` / `createIntent`). */
+  intentId: string | null;
 }
 
 /**

@@ -59,6 +59,32 @@ export const STRIPE_KNOWN_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Error types whose `message` Stripe writes for the payer. Any other Stripe
+ * message describes the merchant's request or account (a masked API key, an
+ * idempotency key, a customer id), so the Core does not forward it when the
+ * failure comes from its own server-side calls (SPEC §6.3.1).
+ */
+export const STRIPE_PAYER_FACING_TYPES: ReadonlySet<string> = new Set([
+  "card_error",
+  "StripeCardError",
+]);
+
+/**
+ * Stripe error codes that say "not now" rather than "no": the same request
+ * can succeed later (a 429), or once the operator fixes the key. A 3DS resume
+ * that fails with one of these keeps the redirect URL, like a failure without
+ * a code (SPEC §4 "resume 失敗の分類"). Treating them as decisive dropped the
+ * URL of a payment that may have gone through, and the next page load created
+ * a second intent for the same cart.
+ */
+export const STRIPE_TRANSIENT_CODES: ReadonlySet<string> = new Set([
+  "rate_limit",
+  "lock_timeout",
+  "api_key_expired",
+  "platform_api_key_expired",
+]);
+
+/**
  * Upper bound on the sanitized `message` length that crosses the wire /
  * reaches the DOM. A pathological server-side throw (`new Error(bigString)`)
  * would otherwise flood logs, the WebSocket frame, and UI renderers.

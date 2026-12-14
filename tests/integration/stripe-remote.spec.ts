@@ -39,6 +39,17 @@ test("remote payment flow auto-prepares and submits through the fake Stripe.js b
   expect(server.state.createCalls[0].options).toMatchObject({ amount: 1980, currency: "jpy" });
 });
 
+test("an element moved to another parent in the tick it was added still shows the form and pays", async ({ page }) => {
+  await page.goto(`http://localhost:${server.port}/client.html?scenario=move`);
+  await expect(page.locator("#status")).toHaveText("done", { timeout: 15000 });
+
+  const results = JSON.parse((await page.locator("#results").textContent()) ?? "{}");
+  expect(results.status).toBe("succeeded");
+  expect(results.error).toBeNull();
+  expect(results.statusEvents).not.toContain("failed");
+  expect(results.confirmCalls).toHaveLength(1);
+});
+
 test("remote payment flow without optional inputs and with a bare payment_method id reaches succeeded", async ({ page }) => {
   // Regression for @wc-bindable/remote >= 0.10 (strict JsonValue): the
   // prepare() hint used to carry `customerId: undefined` etc. and the

@@ -77,24 +77,24 @@
 ## 4. State Machine
 
 ```
-      ┌─────────── reset() ──────────────┐
-      │                                  │
-      ▼                                  │
-    idle ──requestIntent()──► collecting (Elements mounted, user entering)
-                                │
-                                └── submit() ──► processing
-                                                  │
-                                                  ├──► succeeded
-                                                  │
-                                                  ├──► requires_action
-                                                  │       │
-                                                  │       └─ redirect(3DS)
-                                                  │              │
-                                                  │              ▼
-                                                  │          processing (再入)
-                                                  │
-                                                  └──► failed ──reset()──► idle
+   idle ──requestIntent()──► processing ──► collecting (Elements mounted, user entering)
+    ▲                        (作成中)            │
+    │                                            └── submit() ──► processing (confirm 中)
+    │                                                 ▲              │
+    │                                                 │              ├──► succeeded
+    │                                                 │              ├──► requires_action ──► (webhook / resume)
+    │                                                 │              ├──► processing (webhook 待ち)
+    │                                                 └── submit() ──┴──► failed
+    │
+    └────────── reset() / abort(): どの状態からでも
 ```
+
+**遷移の決まり**:
+
+- **`succeeded` は、その intent の終わりの状態である。** confirm の報告、provider への照会、webhook のどれかで `succeeded` になったら、その後に届いたどの報告、照会の結果、webhook でも変わらない。変わるのは `reset()`、`cancelIntent` の成功、新しい `requestIntent` / `resumeIntent` だけである。支払い済みの intent をもう一度 confirm すると Stripe.js はエラーを返し、応答の失われた confirm は webhook の後に `failed` と報告される。どちらも、支払った利用者に失敗と見せてはならない(MUST)。
+- **拒否の後は、同じ intent で `submit()` し直せる。** `reset()` は要らない。フォームも残っている。
+- **`submit()` は、カードの拒否では正常に終わる。** 結果は `status` と `error` で見る。reject するのは、confirm が例外を投げたとき、フォームが無いとき、Core につながっていないときである。`succeeded` のときの `submit()` は何もしない。
+- **intent の作成に失敗したら `idle` に戻る。** `failed` は confirm の失敗と、取り消された・支払い方法が無効になった intent だけを表す。`failed` のときは必ず `error` がある(Stripe が理由を返さなければ `{ message: "Payment failed." }`)。
 
 ### status の union
 
@@ -102,8 +102,8 @@
 type StripeStatus =
   | "idle"            // 初期・reset 後
   | "collecting"      // Elements が mount 済、ユーザーが入力中
-  | "processing"      // confirmPayment 呼び出し中 / webhook 待ち
-  | "requires_action" // 3DS などの追加アクション中(redirect 前後)
+  | "processing"      // intent の作成中 / confirm の呼び出し中 / webhook 待ち
+  | "requires_action" // 3DS や店頭払いなど、利用者の追加の行動を待っている
   | "succeeded"       // PaymentIntent が succeeded / SetupIntent が succeeded
   | "failed";         // Stripe から失敗が返った、または client-side error
 ```
@@ -117,33 +117,43 @@ Stripe の PaymentIntent/SetupIntent ネイティブ status から `StripeStatus
 | `succeeded` | `succeeded` | チャージ確定 |
 | `requires_capture` | `succeeded` | **manual-capture flow** (`capture_method: "manual"`)。charge は authorized + hold 済で、ユーザー側の UX 完了。キャプチャは merchant 側で `paymentIntents.capture()` を別途呼ぶ。browser 観察面は "payment complete" 相当 |
 | `requires_action` | `requires_action` | 3DS 等 |
-| `requires_confirmation` | `requires_action` | `_reconcileFromIntentView` (retrieve side) で観測。Bank debit 系で稀に発生 |
+| `requires_confirmation` | `requires_action` | retrieve と confirm の結果の両方で同じ。Bank debit 系で稀に発生 |
 | `processing` | `processing` | 非同期決済 (bank debit 等) の中間 |
 | `requires_payment_method` | `failed` | 直前の attempt が decline 等で失敗し PM 再入力要 |
-| `canceled` | `failed` | `last_payment_error` があれば error に反映 |
-| 上記以外(文字列でない値を含む) | **unchanged** | `stripe-checkout:unknown-status` を dispatch し status は現状維持 (webhook 権威)。retrieve の `status` が文字列でなければ、その値は detail に載せず `status: ""` とし、`reason` に値の型名だけを書く(§7.4) |
+| `canceled` | `failed` | `last_payment_error` があれば error に反映。なければ `"Payment failed."` |
+| 上記以外(文字列でない値を含む) | **unchanged**(confirm の結果なら `processing`) | `stripe-checkout:unknown-status` を dispatch し status は現状維持 (webhook 権威)。retrieve の `status` が文字列でなければ、その値は detail に載せず `status: ""` とし、`reason` に値の型名だけを書く(§7.4) |
+
+confirm の結果が上記以外だったときは、支払いが進んでいるかもしれないので、Shell は `processing` を報告して webhook を待つ。
+
+**webhook からの反映**: Core が観測状態に反映するのは、今の intent と id が一致する event のうち、`payment_intent.*` / `setup_intent.*` の `succeeded`、`payment_failed`(`setup_failed`)、`requires_action`、`processing`、`canceled` と、`status` が `requires_capture` の `payment_intent.amount_capturable_updated` だけである。ほかの intent の event と、`charge.*` などほかの種類の event は、登録された handler には渡るが、観測状態は変えない。
+
+**manual capture の後**: `requires_capture` を `succeeded` とするのは、利用者の手続きが終わったことを表すためである。その後に merchant が与信を取り消しても、期限が切れても、一部だけ capture しても、`status` と `amount` は変わらない。必要なアプリは `registerWebhookHandler` で自分で受ける。
 
 ### loading は別軸
 
-`loading: boolean` は **何らかの非同期操作が進行中** であることを示し、`status` とは直交する(s3-uploader の `loading` / `uploading` 分離と同じ)。具体的には次のいずれかで `true` となる:
+`loading: boolean` は **何らかの非同期操作が進行中** であることを示し、`status` とは直交する(s3-uploader の `loading` / `uploading` 分離と同じ)。具体的には次のいずれかで `true` となる(どれも Core の操作である):
 
-- Shell 側: Stripe.js のスクリプトロード、Elements の初期 mount 中
-- Core 側: `requestIntent` / `resumeIntent` の provider 呼び出し中、`reportConfirmation` の `processing` 分岐での provider polling 中
+- `requestIntent` / `resumeIntent` の provider 呼び出し中、confirm の呼び出し中、`processing` のまま webhook を待っている間
 
-UI を `loading` に直結すると、サーバーサイドの intent 作成や 3DS 復帰中もスピナが立つ。ブラウザ側の Stripe.js 初期化だけを区別したい場合は `stripe-checkout:element-ready` を使うこと。
+UI を `loading` に直結すると、サーバーサイドの intent 作成や 3DS 復帰中もスピナが立つ。ブラウザ側の Stripe.js の読み込みと Elements の mount は `loading` に含まれない。それを待つには `stripe-checkout:element-ready` を、読み込めなかったことを知るには `error` を使うこと(§7.4)。
 
 ### requires_action の扱い
 
-3DS challenge は Stripe が `return_url` への redirect として処理する。Shell は redirect 前に `status = "requires_action"` を立てる。戻ってきたページでは:
+3DS challenge は Stripe が `return_url` への redirect として処理する。redirect するかどうかは Stripe.js が決め、Shell には事前に知らされない。そのため `status` は `processing` のままページを離れる(webhook の `requires_action` が先に届けば `requires_action` になる)。戻ってきたページでは:
 
 1. URL のクエリから intent id **と** Stripe 発行の `client_secret` の**両方**を読む(Stripe は redirect URL に必ず両方を載せる):
    - `payment_intent=pi_xxx` + `payment_intent_client_secret=pi_xxx_secret_yyy`
    - または `setup_intent=seti_xxx` + `setup_intent_client_secret=seti_xxx_secret_yyy`
+  - id と `client_secret` の片方しか無い URL は、redirect の戻りとみなさない。resume はせず、auto-prepare は通常どおり走る
   - 万一 malformed URL で両方の tuple が同時に存在する場合、Shell は決定的に payment tuple を優先する
+  - 同じパラメータが 2 回以上現れる URL では、resume も prepare もしない。`error` に `code: "redirect_url_ambiguous"` を立てる
+  - 1 つのページに `<stripe-checkout>` を 2 つ以上置くと、どれもこの URL を読んで同じ支払いを復元する。`return_url` のページには 1 つだけ置く
 2. `StripeCore.resumeIntent(intentId, mode, clientSecret)` RPC を呼ぶ。
 3. Core は server-side で `provider.retrieveIntent` を叩き、**retrieve された intent の `client_secret` と Shell から渡された `clientSecret` が一致すること**を検証する(default-secure、常時有効)。
-4. 追加で `registerResumeAuthorizer` が登録されていればそれを呼び、`false` なら reject(defense-in-depth、任意)。
-5. 全認可を通過したら `_activeIntent` を再構築し observable state を fold する。
+4. 追加で `registerResumeAuthorizer` が登録されていればそれを呼び、`true` 以外なら reject(defense-in-depth、任意)。
+5. 全認可を通過したら `_activeIntent` を再構築し observable state を fold する。認可を待つ間にその intent の webhook が届いていたら、もう一度 retrieve してから fold する(まだ active でない intent の webhook は反映できず、再送は dedup で消えるため)。
+
+resume の結果が `failed` や `requires_action` のとき、フォームは自動では出ない。もう一度支払わせるなら、アプリが `reset()` と `prepare()` を呼ぶ。
 
 **Authorization model**: resume での所有権証明は Stripe が `return_url` に載せる `client_secret` の知識。これは Stripe 自身が `stripe.retrievePaymentIntent(clientSecret)` で使っているモデルと同じ。Bare intent id だけ(secret なし)で resume を通す経路は存在しない。
 
@@ -151,17 +161,17 @@ UI を `loading` に直結すると、サーバーサイドの intent 作成や 
 
 **Authorizer が必要なケース**: clientSecret 検証で「この intent を正規に保有していること」は担保できるが、intent と authenticated user の結びつき(メタデータに `userId` を入れて `ctx.sub` と照合するなど)はアプリのドメインロジック。`registerResumeAuthorizer` は任意だが、マルチテナント・管理画面など「clientSecret 漏洩時の被害を最小化したい」ケースでは登録推奨。
 
-**Authorizer の denial 契約**: authorizer が `false` を返した場合と例外を throw した場合は**同じ denial パス**を通る:
+**Authorizer の denial 契約**: authorizer が `true` 以外を返した場合(`undefined`、`"false"`、`{ allowed: false }` なども)と例外を throw した場合は**同じ denial パス**を通る:
 - observable `error` は `{ code: "resume_not_authorized", message: "resume rejected by registered authorizer." }` に正規化される。
 - 呼び出し側(`resumeIntent` の caller)が catch する Error の `code` も `resume_not_authorized`。
 - `_activeIntent` は触らず `status = "idle"` に戻る。
 
 raw な authorizer 例外(ACL lookup 失敗、DB エラー、stack trace など)は **wire には乗らない**。代わりに Core の target に `stripe-checkout:authorizer-error` が dispatch され、`detail: { error, intentId, mode }` を運ぶ。operator はサーバー側でこの event を subscribe してログに流せばよい(`stripe-checkout:webhook-warning` と同じ観測点モデル)。
 
-**resume 失敗の分類(redirect URL を消費するか残すか)**: resume が reject したとき、Shell は失敗を「決定的」か「一時的」かに分類して redirect URL の扱いを決める。規則は local / remote で同一で、**Core の回答が Stripe error-code taxonomy(`STRIPE_ERROR_CODE_RE`: 小文字・`_`・`.`、96 文字以内)に合う `code` を持つかどうか**だけで決まる:
+**resume 失敗の分類(redirect URL を消費するか残すか)**: resume が reject したとき、Shell は失敗を「決定的」か「一時的」かに分類して redirect URL の扱いを決める。規則は local / remote で同一で、**Core の回答が Stripe error-code taxonomy(`STRIPE_ERROR_CODE_RE`: 小文字・`_`・`.`、96 文字以内)に合う `code` を持ち、それが「いまはできない」を表す code でないこと**だけで決まる。「いまはできない」を表す code は `rate_limit`、`lock_timeout`、`api_key_expired`、`platform_api_key_expired` である(`STRIPE_TRANSIENT_CODES`。Stripe は [429 の再試行](https://docs.stripe.com/rate-limits)を勧めており、期限の切れた API key は運用者が直せば通る):
 
 - **決定的**(`code` あり)— `resume_client_secret_mismatch` / `resume_not_authorized`、Stripe API の application-level reject(`resource_missing` 等)。同じ URL で再試行しても同じ拒否になるので、Shell は redirect パラメータ(`payment_intent` / `payment_intent_client_secret` / `setup_intent` / `setup_intent_client_secret` / `redirect_status`)を `history.replaceState` で取り除き、同じ要素での再 resume も止める(reload のたびに resume が繰り返される無限ループの防止)。成功時も同じ扱い。
-- **一時的**(それ以外)— `code` の無い Core 側の失敗(provider が Stripe に届かない `StripeConnectionError`・ネットワーク例外、provider の `retrieveIntent` が intent view を返さない(object でない値で resolve する)、generation の supersede、Core の validation throw)と、Core まで届かなかった失敗(cmd 送信失敗、切断、remote 層が合成する大文字の `WC_BINDABLE_*` code)。URL を残し、次の契機(再接続・再マウント・reload)で resume を再試行できるようにする。3DS 自体は Stripe 側で完了している可能性があり、ここで URL を捨てると intent の終局状態を fold し直す手段が無くなって、同じカートに新しい intent を auto-prepare してしまう(二重課金の露出)。
+- **一時的**(それ以外)— 「いまはできない」を表す Stripe の code、`code` の無い Core 側の失敗(provider が Stripe に届かない `StripeConnectionError`・ネットワーク例外、provider の `retrieveIntent` が intent view を返さない(object でない値で resolve する)、generation の supersede、Core の validation throw)と、Core まで届かなかった失敗(cmd 送信失敗、切断、応答の期限切れ(§8)、remote 層が合成する大文字の `WC_BINDABLE_*` code)。URL を残し、次の契機(再接続・再マウント・reload)で resume を再試行できるようにする。3DS 自体は Stripe 側で完了している可能性があり、ここで URL を捨てると intent の終局状態を fold し直す手段が無くなって、同じカートに新しい intent を auto-prepare してしまう(二重課金の露出)。
 
 | 失敗 | local: throw の `code` | remote: reject の `code` | remote: 送信後に Core が publish した `error` | 分類 / URL |
 |---|---|---|---|---|
@@ -169,10 +179,11 @@ raw な authorizer 例外(ACL lookup 失敗、DB エラー、stack trace など)
 | clientSecret 不一致(provider の `clientSecret` が欠落・文字列でない場合を含む) | `resume_client_secret_mismatch` | 同じ | 同じ code | 決定的 / 消費 |
 | authorizer 拒否(`false` / throw) | `resume_not_authorized` | 同じ | 同じ code | 決定的 / 消費 |
 | Stripe API の reject(`resource_missing` 等) | taxonomy code | 同じ | 同じ code | 決定的 / 消費 |
+| Stripe の「いまはできない」(`rate_limit` 等) | その code | 同じ | 同じ code | 一時的 / 保持 |
 | code 付きの失敗だが Core は publish しない(supersede) | taxonomy code | 同じ | なし | 決定的 / 消費 |
 | provider が Stripe に届かない(code 無し) | なし | なし | code 無しの `error` | 一時的 / 保持 |
 | provider の `retrieveIntent` が object でない値(`null` 等)を返す | なし | なし | code 無しの `error` | 一時的 / 保持 |
-| code 無しで Core も publish しない(supersede、disposed Core 等) | なし | なし | なし | 一時的 / 保持 |
+| code 無しで Core も publish しない(supersede、途中の dispose、disposed Core 等)。Core は resolve せず、必ず reject する | なし | なし | なし | 一時的 / 保持 |
 | Core まで届かない(送信失敗・切断・producer 側の reject・未決の呼び出し数の上限) | — | なし、`WC_BINDABLE_*` または `WCB_REMOTE_PENDING_LIMIT` / `WCB_REMOTE_SHELL_PENDING_LIMIT` | なし(remote 層の code の reject では窓の publish を見ない) | 一時的 / 保持 |
 
 **retrieve 結果の形**: Core は `retrieveIntent` の結果のメンバーを読む前に、それが object(`null` でも配列でもない)であることを確かめる。object でなければ provider は intent について何も答えていないので、所有権検証も authorizer も実行できず、Core は決定に至っていない。Core は固定メッセージ `"[@csbc-dev/stripe] provider.retrieveIntent did not return an intent view object."` の `error` を `code` 無しで publish して同じものを throw し、`status = "idle"` / `loading = false` に戻す(上表のとおり一時的。provider の値は message に含めない)。object であっても `clientSecret` が文字列でなければ「provider が値を入れていない」と同じ扱いで、定数時間比較を省かずに通したうえで `resume_client_secret_mismatch`(決定的)になる。
@@ -196,16 +207,16 @@ remote の `el.error` も同じ窓で決める(§8 の規則 1 / 2): 送信後�
 |---|---|---|
 | `status` | `StripeStatus` | §4 の状態 |
 | `loading` | `boolean` | Core / Shell の非同期操作進行中(§4.loading 参照) |
-| `amount` | `{ value: number; currency: string } \| null` | サーバーで確定した最終金額(payment モード時のみ。setup モードでは常に `null`) |
-| `paymentMethod` | `{ id: string; brand: string; last4: string } \| null` | 成功後のみ。card number / CVC / exp は**絶対に含めない** |
+| `amount` | `{ value: number; currency: string } \| null` | サーバーで確定した最終金額(payment モード時のみ。setup モードでは常に `null`)。作成か resume のときの値で、後の capture や返金には追従しない |
+| `paymentMethod` | `{ id: string; brand: string; last4: string } \| null` | 成功後のみ。`succeeded` より少し遅れて入ることがある(§6.4)。カード以外の支払い方法では `null` のまま。card number / CVC / exp は**絶対に含めない** |
 | `intentId` | `string \| null` | PaymentIntent / SetupIntent の id |
 | `error` | `StripeError \| null` | 失敗時のサニタイズ済みエラー |
 
 ### 5.2 Observable surface に出さないもの(非露出 invariant)
 
-- **`clientSecret`** — Shell 内部の private field のみで保持。`bind()` / `data-wcs` にも `.clientSecret` プロパティにも出さない。理由: 単一 intent の confirmation トークンであり、露出しても致命ではないが、露出しないことで誤った再送・ログ混入・XSS 経由流出の窓を完全に閉じる。debug が必要な場合は開発時のみ console にダンプする開発者の責任とする(本体には debug フラグを設けない)。
+- **`clientSecret`** — Shell の `#private` field のみで保持。`bind()` / `data-wcs` にも、要素のどのプロパティや属性、イベントにも出さない。理由: 単一 intent の confirmation トークンであり、露出しても致命ではないが、露出しないことで誤った再送やログ混入を防ぐ。同じページで動く悪意のあるスクリプト(XSS)への防御ではない。そのスクリプトは Stripe.js の呼び出しや WebSocket を横取りできる。debug が必要な場合は開発時のみ console にダンプする開発者の責任とする(本体には debug フラグを設けない)。
 - **`publishableKey`** — 静的 config(attribute / property で入る)であり observable の意味が無いため含めない。
-- **`stripe` / `elements` インスタンス** — DOM に隠蔽。外部 JS からの direct 操作を許すと Case C の前提(iframe 隔離 + Core control)が崩れる。
+- **`stripe` / `elements` インスタンス** — 公開しない。要素の `_` で始まる欄は内部の実装であり、アプリが触れると Case C の前提(iframe 隔離 + Core control)が崩れる。
 - **サーバー側の秘密情報(`STRIPE_SECRET_KEY`, webhook signing secret)** — Core の constructor に渡された後、getter / toString も生やさない。
 
 ### 5.3 Inputs(attribute / property)
@@ -213,9 +224,9 @@ remote の `el.error` も同じ窓で決める(§8 の規則 1 / 2): 送信後�
 | name | attribute | 説明 |
 |---|---|---|
 | `mode` | `mode` | `"payment"` \| `"setup"` |
-| `amountValue` | `amount-value` | payment モード時のヒント(サーバーが最終決定) |
+| `amountValue` | `amount-value` | payment モード時のヒント(サーバーが最終決定)。最小通貨単位(JPY なら円、USD ならセント)。負の値と、数値に解釈できない値は、無いものとして扱う |
 | `amountCurrency` | `amount-currency` | 同上 |
-| `customerId` | `customer-id` | setup モード時に Stripe Customer に紐付ける場合 |
+| `customerId` | `customer-id` | Stripe Customer に紐付ける場合のヒント。どちらの mode でも `IntentBuilder` に渡る |
 | `appearance` | (property only) | Stripe Elements Appearance API の JSON |
 | `publishableKey` | `publishable-key` | `pk_live_...` or `pk_test_...` |
 | `returnUrl` | `return-url` | 3DS redirect 後の戻り先 URL |
@@ -232,12 +243,30 @@ remote の `el.error` も同じ窓で決める(§8 の規則 1 / 2): 送信後�
 
 | name | 説明 |
 |---|---|
-| `prepare()` | Core に `requestIntent` → clientSecret 取得 → Elements を DOM に mount。idempotent。通常は `connectedCallback` / `attachLocalCore` / `_connectRemote` から auto-fire するので明示呼び出しは不要 |
-| `submit()` | Elements に対して `confirmPayment` / `confirmSetup` を呼ぶ。未 prepare 時は内部で prepare を走らせる |
-| `reset()` | idle に戻し、Elements を unmount。サーバー intent はそのまま(cancel しない) |
-| `abort()` | サーバー RPC で PaymentIntent.cancel + Elements unmount + Core を idle に |
+| `prepare()` | Core に `requestIntent` → clientSecret 取得 → Elements を DOM に mount。idempotent。最初のフォームは auto-prepare が出すので呼ばなくてよい。`reset()` / `abort()` の後と、3DS から戻った後は、アプリが呼ぶ。決着のついていない支払いがあれば、先にそれを確かめる(下の「決着のついていない支払い」) |
+| `submit()` | Elements に対して `confirmPayment` / `confirmSetup` を呼ぶ。未 prepare 時は内部で prepare を走らせる。`succeeded` なら何もしない |
+| `reset()` | idle に戻し、Elements を unmount。サーバー intent はそのまま(cancel しない)。**自動では prepare し直さない** |
+| `abort()` | サーバー RPC で PaymentIntent.cancel + Elements unmount + Core を idle に。支払いが成立していて Stripe が取り消しを断ったときは、idle にせず、その結果(`succeeded` など)を見せる |
 
 Shell 内部の Core RPC(`requestIntent`, `reportConfirmation`, `cancelIntent`, `resumeIntent`)は**外部非公開**。`s3-uploader` が `upload()` / `abort()` だけを Shell 層で forward する設計と同型。
+
+`reset()` と、要素を DOM から外すことは、進行中の `prepare()` と `submit()` を手放す。次の `prepare()` / `submit()` は、前の呼び出しが終わっていなくても新しく始まる(MUST)。前の呼び出しは、終わったところで自分の作った intent を片付け、要素には触れない。`abort()` は、取り消す intent を知るために、進行中の prepare を待ってから取り消す。
+
+#### 決着のついていない支払い
+
+confirm を呼んだ後に WebSocket が切れると、カードは請求されたのに、サーバーもアプリもそれを知らないことがある。そこで新しいフォームを出すと、利用者は二重に支払う。これを防ぐため、Shell は confirm を呼んだ intent(id、mode、`clientSecret`)を、Core に最終の結果(`succeeded` / `failed`)が届くまで要素の中に覚えておく。覚えている間は、要素は新しい intent を作らない(MUST)。次に Core とつながったとき、または `prepare()` が呼ばれたときに、3DS の復帰と同じ `resumeIntent`(所有権の検証と失敗の分類も同じ。§4)で決着を確かめる:
+
+| 結果 | 要素の動き |
+|---|---|
+| `succeeded` | そのまま見せる。フォームも新しい intent も出さない |
+| `processing` / `requires_action` | そのまま見せ、次の接続まで覚えておく |
+| `failed` | 古い intent を `cancelIntent` で取り消し、**取り消せたときだけ**新しい intent を作ってフォームを出す。取り消しを断られたら、その間に成立したので、もう一度確かめて見せる。この間の `failed` は失敗として通知しない |
+| 一時的な失敗(Stripe に届かないなど) | `error` を見せ、覚えておく。次の接続か `prepare()` でもう一度確かめる |
+| 決定的な失敗 | 忘れる。次の `prepare()` は新しい intent を作る |
+
+`reset()` は覚えている支払いを忘れる。ただし confirm の呼び出しがまだ終わっていなければ忘れない。取り消せない請求が進んでいるかもしれないからである。`reset()` の後に届いた結果は画面には出さず、成立していれば `Stripe.setLogger` の logger に流す(phase `late-confirmation`)。
+
+記憶は要素のインスタンスにあり、ページの再読み込みや別のインスタンスには引き継がれない。サーバー側でも、支払い済みのカートに intent を作らないこと(§9.3)。
 
 #### auto-prepare のライフサイクル
 
@@ -247,9 +276,10 @@ Shell 内部の Core RPC(`requestIntent`, `reportConfirmation`, `cancelIntent`, 
 - `publishable-key` 属性が設定済み
 - 動く Core(local `attachLocalCore` か remote proxy)が紐付き済み
 - Elements が未 mount かつ prepare が未 in-flight
-- URL に `payment_intent` / `setup_intent` が**無い**(後者なら `resumeIntent` が優先)
+- URL が redirect の戻りでない(id と `client_secret` の両方がそろっていれば `resumeIntent` が優先。§4)
+- 決着のついていない支払いが無い(あれば、その確認が優先)
 
-これらは `connectedCallback` / `attachLocalCore` / `_connectRemote` の各フックから `_maybeAutoPrepare()` で冪等に試みられる。順序依存なく、最後にプレ条件が揃った時点で一度だけ発火する。
+これらは `connectedCallback` / `attachLocalCore` / `_connectRemote` と、`publishable-key` の変更の各フックから `_maybeAutoPrepare()` で冪等に試みられる。順序依存なく、最後にプレ条件が揃った時点で一度だけ発火する。失敗しても自分ではやり直さない(`error` に理由が入る)。`reset()` / `abort()` の後も発火しない。
 
 ---
 
@@ -259,7 +289,7 @@ Shell 内部の Core RPC(`requestIntent`, `reportConfirmation`, `cancelIntent`, 
 
 ```ts
 interface PaymentIntentOptions {
-  amount: number;
+  amount: number; // 最小通貨単位の正の整数
   currency: string;
   customer?: string;
   metadata?: Record<string, string>;
@@ -307,7 +337,11 @@ interface IStripeProvider {
   ): StripeEvent;
 }
 
-type IntentBuilder = (req: IntentRequest, ctx: UserContext) => PaymentIntentOptions | SetupIntentOptions | Promise<...>;
+// mode は必須で、req.mode と同じ値を返す
+type IntentBuilderResult =
+  | ({ mode: "payment" } & PaymentIntentOptions)
+  | ({ mode: "setup" } & SetupIntentOptions);
+type IntentBuilder = (req: IntentRequest, ctx: UserContext | undefined) => IntentBuilderResult | Promise<IntentBuilderResult>;
 type WebhookHandler = (event: StripeEvent) => Promise<void> | void;
 
 interface WebhookRegisterOptions {
@@ -320,14 +354,18 @@ interface WebhookRegisterOptions {
 ```ts
 class StripeCore extends EventTarget {
   constructor(provider: IStripeProvider, opts: {
-    webhookSecret?: string;
-    userContext?: UserContext;
+    webhookSecret?: string;        // 無ければ handleWebhook は reject する
+    userContext?: UserContext;     // builder / authorizer の ctx。後から替えられない
+    target?: EventTarget;          // イベントの送り先。既定は Core 自身
+    cancelSetupIntents?: boolean;  // 既定 false(§8.1 cancelIntent)
+    webhookDedupCapacity?: number; // 既定 1024
   });
 
   /**
    * amount / currency / metadata の最終決定点。必須登録。
    * 未登録のまま requestIntent が来た場合、Core は即座に throw し
    * Shell には error イベントが返る(誤設定の fail-loud)。
+   * 2 回登録すると後のものだけが効く(registerResumeAuthorizer も同じ)。
    */
   registerIntentBuilder(build: IntentBuilder): () => void;
 
@@ -377,8 +415,10 @@ class StripeCore extends EventTarget {
    * rawBody は Buffer/string(body-parser の前段で保全されたもの)。
    * signatureHeader は `stripe-signature` ヘッダの値。
   * 署名検証 → event の形の検証 → dedup → status fold → 登録済み handler 実行。
-  * resolve / reject するのは handler(fatal / non-fatal とも)をすべて実行し終えた後で、
+  * resolve / reject するのは handler(fatal / non-fatal とも)を実行し終えた後で、
   * HTTP ルートはその結果で応答する(下の「処理してから応答する設計」)。
+  * handler は登録順に 1 つずつ走る。fatal handler が throw したらそこで止まり、
+  * 後ろの handler は走らない(再送のときに最初から走る)。
   * 同じ id の配送が処理中なら、dedup の段で最初の配送の結果を待ち、同じ結果で終わる。
   * fold か handler を await している間に dispose() されたら、残りの handler を走らせずに
   * dispose 済みのエラーで reject する(下の「処理の途中の dispose」)。
@@ -386,6 +426,15 @@ class StripeCore extends EventTarget {
   handleWebhook(rawBody: string | Buffer | Uint8Array, signatureHeader: string): Promise<void>;
 }
 ```
+
+**Core は 1 接続に 1 つ**: `StripeCore` は 1 人の利用者の 1 つの支払いを表す。`status`、`amount`、`paymentMethod`(カードの brand / last4)、active な intent はインスタンスの状態であり、つながっているすべてのブラウザに配られる。`userContext` も 1 つしか持てない。複数の利用者で 1 つの Core を共有してはならない(MUST NOT)。共有すると、他人の支払いの状態とカードの下 4 桁が見え、後から来た利用者の intent が前の利用者の支払いを置き換える。WebSocket の接続ごとに作り、閉じたら `dispose()` する。
+
+**webhook を受ける Core**: 利用者は支払った直後にタブを閉じることがある。そのとき `payment_intent.succeeded` が届いても、接続ごとの Core はもう無い。注文の確定などの handler は、接続とは別に、プロセスと同じ寿命の Core を 1 つ作って登録する(MUST)。この Core は intent を作らず、ブラウザともつながない。HTTP ルートは次の順で呼ぶ:
+
+1. 常駐の Core の `handleWebhook` を await し、その結果で応答する(下の表)。署名の検証も注文の確定もここで行う。
+2. 成功したら、接続ごとの Core の `handleWebhook` に同じ body と署名を渡す。こちらには handler を登録しない。今の intent と一致する Core だけが画面の状態を変える。await せず、失敗はログに流す。応答には影響させない。
+
+2 は表示だけのためなので、複数のプロセスで動かすなら、intent id から接続を持つプロセスへ配る。配らなければ画面は `processing` のままになるが、注文は 1 で確定する。接続ごとの Core だけで webhook を受ける構成は、誰もつながっていないときに event を失う。1 つの event を複数の Core に渡すと、それぞれの Core が自分に登録された handler を走らせる(dedup window は Core ごと)。
 
 **`verifyWebhook` の戻り値の形**: Core は署名検証の後、event のどのメンバーを読むよりも前に、provider が返した値の形を確かめる(retrieve の結果に対する検査と同じ方針。§4)。条件は、object(`null` でも配列でもない)であること、`type` が空でない文字列であること、`data` と `data.object` が object であること。満たさなければ、固定メッセージ `"[@csbc-dev/stripe] provider.verifyWebhook did not return a valid event: <理由>."` で reject する。理由には欄の名前と値の型名(`null` / `number` / `array` / `empty string` など)だけを書き、値は含めない。署名検証の失敗と同じく何も変えない: observable state、Core の target へのイベント、handler、dedup window のどれにも触れないので、provider を直した後に同じ event id が再び届けば(Stripe の再送、ダッシュボードからの再送)通常どおり処理される。`id` は検査しない(空白以外の文字を含む文字列でない `id` は dedup を通らないだけ、という従来の契約。上の `registerWebhookHandler` の項)。独自 `IStripeProvider` の `verifyWebhook` はこの形を返すこと。
 
@@ -399,7 +448,7 @@ class StripeCore extends EventTarget {
 
 署名検証の失敗と形の不正が observable state・handler・dedup window に触れないのは、この再送で同じ event id が届いたときに通常どおり処理するためである。失敗した配送に 2xx を返してはならない(event が ack され再送が終わる)。失敗が数日続くエンドポイントは Stripe に無効化されるので、500 はログに流して監視する。
 
-**処理してから応答する設計(意図的)**: Stripe は、タイムアウトを起こしうる複雑な処理の前に 2xx をすばやく返すことを推奨し、受け取った event を非同期のキューで処理する構成を勧めている([Quickly return a 2xx response](https://docs.stripe.com/webhooks#acknowledge-events-immediately)、[Create a handler](https://docs.stripe.com/webhooks#webhook-endpoint-def)、[Handle events asynchronously](https://docs.stripe.com/webhooks#handle-events-asynchronously))。`handleWebhook` はこれに従わない。署名検証・形の検証・dedup・fold・登録済み handler の実行(fatal / non-fatal とも、登録順に 1 つずつ await)をすべて終えてから resolve / reject し、HTTP ルートはその結果で応答する(上の表)。fold は succeeded 分岐で `provider.retrieveIntent` を 1 回呼ぶことがあり(§6.4)、これも応答までの時間に含まれる。この順序は意図したものである。
+**処理してから応答する設計(意図的)**: Stripe は、タイムアウトを起こしうる複雑な処理の前に 2xx をすばやく返すことを推奨し、受け取った event を非同期のキューで処理する構成を勧めている([Quickly return a 2xx response](https://docs.stripe.com/webhooks#acknowledge-events-immediately)、[Create a handler](https://docs.stripe.com/webhooks#webhook-endpoint-def)、[Handle events asynchronously](https://docs.stripe.com/webhooks#handle-events-asynchronously))。`handleWebhook` はこれに従わない。署名検証・形の検証・dedup・fold・登録済み handler の実行(fatal / non-fatal とも、登録順に 1 つずつ await。fatal の throw で止まる)を終えてから resolve / reject し、HTTP ルートはその結果で応答する(上の表)。この順序は意図したものである。succeeded の event で `paymentMethod` を補う `provider.retrieveIntent`(§6.4)は、表示のためだけのものなので、handler も応答もこれを待たない(MUST NOT)。
 
 理由:
 
@@ -415,6 +464,7 @@ class StripeCore extends EventTarget {
 - 同時に待つ重複がいくつあっても、すべて同じ結果で終わる。処理中の記録は、最初の配送の成功・失敗と `dispose()` のどれでも消える。
 - dedup の対象外の id(空文字・空白だけ・欠落・文字列でない値)は待ち合わせない。同時に届いた配送はそれぞれ fold と handler を並列に走らせる(従来どおり)。
 - handler の中から同じ event で `handleWebhook` を呼んで await してはならない。その呼び出しは handler 自身が終わるのを待つので、どちらも終わらない。
+- 終わらない handler を Core は打ち切らない。最初の配送も、待っている重複も終わらない。外部の呼び出しには handler の中で期限を付ける。
 
 **処理の途中の dispose**: 配送の fold か handler を await している間、または `stripe-checkout:webhook-warning` の listener の中で Core が `dispose()` されたら(handler 自身が呼んだときも、別の処理が呼んだときも)、その配送はその await や dispatch から戻ったところで残りの handler を走らせずに、dispose 済みのエラー(`[@csbc-dev/stripe] StripeCore has been disposed.`)で reject する(500)。Stripe が再送し、event は別の Core かプロセスで処理される。そのとき await していた handler 自身が失敗していた場合(fatal でも non-fatal でも)、その失敗は dispose 済みのエラーの `cause`(列挙されない、ES2022 の `new Error(message, { cause })` と同じ属性)に付き、ルートのログで追える。webhook のエラーは remote の wire を通らないので、`cause` がブラウザに届くことはない。resolve して 200 を返すと、走らなかった fatal handler の event が ack され、Stripe の再送が止まって失われる。
 
@@ -439,7 +489,7 @@ class StripeCore extends EventTarget {
 
 - Stripe は失敗した event を再送しない。fatal handler の失敗、署名検証の失敗、形の不正はすべて 200 で ack 済みなので、失敗の検出と再処理はアプリの責任になる(失敗した `event.id` を記録してダッシュボードか CLI から再送する、Events API で event を取り直してアプリ側で処理する、など)。Event deliveries タブの表示も処理の成否を表さなくなる。
 - `handleWebhook` は受け取ってすぐに呼ぶ。raw body と署名ヘッダをキューに積んで後から呼ぶと、stripe-node の署名検証はタイムスタンプが許容幅(既定 5 分)を過ぎた配送を拒否する([Preventing replay attacks](https://docs.stripe.com/webhooks#replay-attacks))。処理を後に回したいなら、上の推奨どおり handler の中で検証済みの event をアプリ側に記録する。
-- 応答と処理が切り離されるので、処理を待たずに次の配送を受け付け、同じ intent の webhook が並列に走りやすくなる。下の「並列 webhook の直列化」に従う。
+- 応答と処理が切り離されるので、処理を待たずに次の配送を受け付け、同じ intent の webhook が並列に走りやすくなる。下の「順序の入れ替わり」に従う。
 
 設計トレードオフ: Core は webhook を受けると handler 実行前に observable state を fold する。
 そのため fatal handler が throw した場合でも UI は先に `succeeded` などを観測しうる一方、
@@ -452,19 +502,15 @@ UI の即時反映を優先しつつ、配送確定(ack)の最終判定は handl
 - 従って `payment_intent.succeeded` が 2 回配送されても、状態が既に `succeeded` ならイベント再発火はない。
 - アプリ側 webhook handler は **別途** `event.id` + DB uniqueness でべき等化すること (SPEC §6.2 の原則)。
 
-**並列 webhook の直列化**: `_foldWebhookIntoState` は succeeded 分岐で `await this._provider.retrieveIntent(...)` を持つ。同一 PaymentIntent に対して `payment_intent.processing` → `payment_intent.succeeded` が短時間連続で配送され、**HTTP ルート側で並列に処理された場合** (Fastify の並列リスナ、µWebSockets 系、個別 request を独立 goroutine 風に扱うフレームワーク)、retrieve await を跨いだ fold 間で finalize 順が逆転する余地がある。具体的には:
+**順序の入れ替わり**: Stripe は event の順序を保証しない([Event ordering](https://docs.stripe.com/webhooks#event-ordering))。`succeeded` は intent の終わりの状態なので(§4)、後から届いた `processing` や `payment_failed` で戻ることはない。fold は途中で何も待たないので、並列に届いた配送が 1 つの fold の中に割り込むこともない。残るのは、終わっていない状態どうしの入れ替わりである。たとえば 1 回目の試行の `payment_failed` が 2 回目の confirm の途中に遅れて届くと、画面は一時的に `failed` になり、2 回目の結果で直る。これも避けたいアプリは、HTTP ルート側で webhook を intent id ごとに直列化し、event の `created` や retrieve の結果で古いものを捨てる。
 
-- A (`processing` 配送) が fold 同期プレフィクス実行 → 同期完
-- B (`succeeded` 配送) が interleave し `retrieveIntent` await 中
-- C (`processing` もう 1 件) が Flow A のあと着弾 → 古いステータスで上書きしうる
-
-同じ `event.id` の配送どうしは Core が待ち合わせる(上の「処理中の重複」)ので、ここで問題になるのは別々の event である。Express デフォルト / 単一プロセス Node の request 直列化運用では顕在化しないが、**高並列 HTTP フレームワーク利用時は HTTP ルート側で webhook を intent-id 単位にシリアライズすることを推奨** (単純には Mutex / in-memory queue、水平スケール時は DB 行ロック or Stripe の `event.id` を key にしたキュー消化)。Core 側は **シリアライズ済み配送を前提に fold 正当性を保証**している。並列配送対応の per-intent-id mutex を Core に内蔵する案は v1 スコープ外 — アプリ側の運用層で解決する。
+同じ `event.id` の配送どうしは Core が待ち合わせる(上の「処理中の重複」)。別々の event の handler は並列に走りうるので、同じ注文を触る handler はアプリ側で排他する。per-intent-id mutex を Core に内蔵する案は v1 スコープ外である。
 
 ### 6.4 `reportConfirmation` の paymentMethod 補完
 
 Stripe.js の `confirmPayment` が返す `paymentIntent.payment_method` は **id 文字列のみ**(expand 指定なしのため)であることが多い。Shell はその場合 `paymentMethod` を omit して `reportConfirmation` を投げる。
 
-Core の succeeded 分岐は、`report.paymentMethod` が欠けており `this._paymentMethod` が未セットなら、`provider.retrieveIntent` を best-effort で叩いて補完する。Provider 側の `retrieveIntent` は `expand: ["payment_method"]` を付けて Stripe を呼ぶので、brand / last4 を得られる。失敗しても UI は succeeded のまま、webhook 経由でさらに補完される。
+Core の succeeded 分岐は、まず `status = "succeeded"` を publish する。そのうえで `report.paymentMethod` が欠けており `this._paymentMethod` が未セットなら、`provider.retrieveIntent` を best-effort で叩いて補完する。`reportConfirmation` はこの補完を待たずに resolve する(表示用の照会が遅いことで、成功の表示や `submit()` の完了を遅らせない)。Provider 側の `retrieveIntent` は `expand: ["payment_method"]` を付けて Stripe を呼ぶので、brand / last4 を得られる。失敗しても UI は succeeded のまま、webhook 経由でさらに補完される。照会の途中なら、webhook は 2 つ目の照会を始めない。
 
 補完に使うのは provider の `paymentMethod` そのものではなく、Core が `{ id, brand, last4 }` の 3 欄だけで組み立て直した値である(§8.2 の規則。Shell の report に同梱された `paymentMethod` と同じ)。規則に合わない値(欄の欠落・型違い・空文字・長さ上限超過)は「retrieve でカードが得られなかった」のと同じ扱いになり、`paymentMethod` は未セットのまま webhook の補完を待つ。`retrieveIntent` の結果そのものが object でない場合(`null` 等)も同じ。webhook の succeeded fold が retrieve で補完する場合も同じ。
 
@@ -477,9 +523,14 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 
 結果、UI は `status=processing` / `loading=true` で webhook の着信を待つ形になり、webhook path が終局状態を反映する。アプリは `stripe-checkout:unknown-status` を subscribe してタイムアウト/エスカレーション policy を実装する。
 
+通常の非同期決済(銀行引き落としなど)も `processing` のまま webhook を待つ。数日かかることがあり、Core も Shell も期限を設けない。画面には「受け付けました。確定したらお知らせします」のように出し、確定はサーバー側の webhook handler で扱う。webhook を設定していない環境では `processing` から出られない。
+
 ### 6.3 IntentBuilder 必須のふるまい
 
 - 未登録時、`requestIntent` RPC は `{ code: "intent_builder_not_registered", message: "..." }` で即時失敗。
+- builder が object を返さなければ(`return` を忘れた分岐など)`intent_builder_invalid_result`、`mode` が要求と違えば(無い場合を含む)`intent_builder_mode_mismatch` で失敗し、`idle` に戻る。
+- provider の `createPaymentIntent` / `createSetupIntent` が、空でない文字列の `intentId` と `clientSecret` を返さなければ、固定メッセージで失敗し、`idle` に戻る。
+- 有効な intent があるまま `requestIntent` をもう一度呼ぶと、Core は新しい intent に移る。前の intent は取り消さない(支払いの途中かもしれないため)。取り消すなら先に `cancelIntent` を呼ぶ。作成の途中で追い越された intent は、誰も confirm できないので Core が取り消す。
 - これは s3-uploader の presign がデフォルトで通る挙動より**厳しい**方針。決済は誤設定が直接金額事故になるため fail-loud を選ぶ。
 
 #### なぜ `IntentBuilder` は必須で `buildIdempotencyKey` は optional なのか
@@ -487,13 +538,25 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 両方とも「多重請求 / 重複処理」を抑える安全弁だが、**必要性のレベルが異なる** ため設計上の扱いを分けている:
 
 - **`IntentBuilder` は「正しく動くため」に必須**: 金額・通貨・customer はサーバー側で権威的に決定する責任の置き場であって、Shell 由来のヒントを素通しで Stripe API に投げると「ブラウザが金額を自由に改竄できる」という即時・致命的な脆弱性になる。未登録で動く仕様は安全に成立しない ─ fail-loud 一択。
-- **`buildIdempotencyKey` は「転送失敗時の二重化を抑える」オプション**: 正常系では重複発行は発生しない。ネットワーク再送・tab 二重サブミット等のリトライ経路で PaymentIntent が二重作成されるのを防ぐための追加防衛層であり、**未設定でも決済フロー自体は成立する**。small-scale / retry 事象が稀な環境では運用上問題が無いので、全員に強制する代わりに optional にしている (README §Security の "Enable idempotent intent creation" 推奨枠)。
+- **`buildIdempotencyKey` は「転送失敗時の二重化を抑える」オプション**: 正常系では重複発行は発生しない。同じ作成の要求を送り直す経路で PaymentIntent が二重作成されるのを防ぐための追加防衛層であり(stripe-node は自分の自動再試行に自分で key を付けるので、残るのはアプリや独自 provider が送り直す場合である)、**未設定でも決済フロー自体は成立する**。small-scale / retry 事象が稀な環境では運用上問題が無いので、全員に強制する代わりに optional にしている (README §Security の "Enable idempotent intent creation" 推奨枠)。
 
 この非対称は `s3-uploader` の registerPresign (必須) / registerPostProcess (optional) と同じ哲学 — プロダクトが破綻する装備は必須、運用ヘッジの装備は opt-in。多重化の実測リスクが高いアプリは必ず設定すること、という README の推奨文言が運用上の整合点。
 
+**idempotency key の条件**: key は、同じ試行を送り直すときは同じで、試行が変われば違わなければならない(MUST)。Stripe は同じ key に、最初の応答をそのまま返す。少なくとも 24 時間は消えない([Idempotent requests](https://docs.stripe.com/api/idempotent_requests))。利用者とカートだけから作った key では、次のことが起きる:
+
+- 一度離れて戻った利用者に、離れたときに取り消した intent が返り、支払えない。
+- 支払いの後で同じカートをもう一度買うと、支払い済みの intent が返る。
+- カートの金額が変わると、Stripe が作成を断る。
+
+Core は 1 回の `requestIntent` で 1 回だけ provider の作成を呼ぶので、接続ごとの id に通し番号を足せば足りる(README の例)。確定していない intent は請求を起こさない。同じカートの二重の支払いを防ぐのは key ではなく、支払い済みのカートに intent を作らない `IntentBuilder` と、要素の「決着のついていない支払い」(§5.4)である。`StripeSdkProvider` は、空文字や文字列でない key を断る(`undefined` は「key なし」)。
+
 #### 6.3.1 IntentBuilder / サードパーティ例外の運用契約
 
-`IntentBuilder` が throw する Error は Core の `_sanitizeError` を通り、Shell 経由でブラウザ側へ到達しうる。`_sanitizeError` は Stripe SDK 由来の型トークン (`card_error`, `invalid_request_error`, …) および `Stripe*Error` クラス名形式を allowlist し、該当する場合に限り `message` フィールドを wire に転送する。したがって **IntentBuilder の実装者は次の契約を守ること**:
+`IntentBuilder` が throw する Error は Core の `_sanitizeError` を通り、Shell 経由でブラウザ側へ到達しうる。サーバー側の呼び出し(`IntentBuilder` と provider の作成・照会・取り消し)の失敗では、カードのエラー(`card_error` / `StripeCardError`)と `[@csbc-dev/stripe]` で始まるものだけが `message` を wire に転送し、ほかは `"Payment failed."` に置き換わる。Stripe のほかのメッセージは merchant の要求やアカウントについて書かれたもので(伏せ字の API key、idempotency key、customer id など)、支払う人に見せるものではない。`code` / `type` は従来どおり転送する。支払いの結果そのもの(Stripe.js の confirm が返したエラーの報告、intent の `last_payment_error`)では、Stripe の型トークンを持つエラーの `message` を転送する。
+
+元の例外は `stripe-checkout:server-error`(§7.4)で Core の target に渡る。運用者はこれをサーバー側でログに流すこと。流さなければ、`"Payment failed."` の原因を知る手段が無い。
+
+allowlist は型トークンだけを見る。したがって **IntentBuilder の実装者は次の契約を守ること**:
 
 - **Stripe の型トークンを人工的に付与しない**。例:
   - ❌ `throw Object.assign(new Error("DB credentials at 10.0.0.5 rejected"), { type: "card_error" });`
@@ -501,7 +564,7 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 - **DB / 外部サービス由来の生例外はサニタイズしてから throw する**。例:
   - ✅ `throw Object.assign(new Error("[@csbc-dev/stripe] builder: cart lookup failed"), {});`
   - ✅ `try { ... } catch { raiseError("builder: unable to resolve amount for cart"); }`
-- Stripe SDK が自然に throw する `StripeCardError` 等は **そのまま** 通して良い。Stripe 側のメッセージはユーザー向けに設計されている。
+- Stripe SDK が自然に throw する例外は **そのまま** 通して良い。支払う人に見せてよいメッセージかどうかは Core が型で決める。
 
 この契約が破られた場合、`_sanitizeError` は Stripe API エラーとの区別がつかないため内部メッセージが wire へ漏れる。Core 側では検知できないため、アプリ実装側の責務となる。
 
@@ -531,6 +594,7 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 
 ### 7.3 Methods
 
+- `el.prepare(): Promise<void>`
 - `el.submit(): Promise<void>`
 - `el.reset(): void`
 - `el.abort(): Promise<void>`
@@ -546,24 +610,31 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 **Shell (`<stripe-checkout>` エレメント) 経由で dispatch されるもの:**
 - `stripe-checkout:trigger-changed` — `trigger` の declarative pulse の開始/終了。`detail: true` で submit 開始、`detail: false` で終了。**エッジトリガ**: `false → true` の遷移でのみ submit を開始し、`true` が連続書き込まれても再発火しない (React / Vue の controlled prop で毎レンダ `el.trigger = true` を書いても二重送信にならない)。内部 `submit()` の reject はここでは再 throw せず、通常の `error` state / `stripe-checkout:error` で観測する。`reset()` / `abort()` が cancel パスで、trigger 自体に cancel セマンティクスはない (`el.trigger = false` は読み戻し整合のみ)。
 - `stripe-checkout:appearance-warning` — `appearance` setter の hot-swap (`elements.update({ appearance })`) が throw したとき。`detail: { message, error }` を通知しつつ、setter 自体は throw せず次回 mount での反映にフォールバック
-- `stripe-checkout:element-ready` — Stripe Elements の Payment Element が `ready` を発火したとき。`detail` なし
+- `stripe-checkout:element-ready` — Stripe Elements の Payment Element が `ready` を発火したとき。`detail` なし。Payment Element が `loaderror`(読み込みの失敗)を発火したときは、専用のイベントは出さず、`error` に理由を立てる。`status` は `collecting` のままなので、アプリは `reset()` と `prepare()` でやり直す
 - `stripe-checkout:element-change` — Payment Element の `change` イベント。`detail: { complete: boolean }` のみ (入力値そのものは PCI スコープを避けるため転送しない)
-- `stripe-checkout:stale-config` — `prepare()` 成功後に `mode` / `amount-value` / `amount-currency` / `customer-id` 属性が変更されたとき。現在の mounted Elements はその時点の値に束縛されているため、変更を効かせるには `reset()` / `abort()` + 再 `prepare()` が必要。`detail: { field, message }`
-- `stripe-checkout:input-warning` — `attributeChangedCallback` で属性値が想定形式でなかったとき。発火条件は以下の 3 ケース:
-  - `amount-value` が finite な数値に解釈できない (例: `amount-value="abc"`)。DOM 属性は raw 文字列を保持するが getter / Core 同期値は `null` に collapse するため、subscription 側でズレを検知できるよう警告する。
+- `stripe-checkout:stale-config` — `prepare()` の途中か成功後に `mode` / `amount-value` / `amount-currency` / `customer-id` 属性が変更されたとき。`prepare()` は始めた時点の値を使い、現在の mounted Elements もその値に束縛されているため、変更を効かせるには `reset()` / `abort()` + 再 `prepare()` が必要。`detail: { field, message }`
+- `stripe-checkout:input-warning` — `attributeChangedCallback` で属性値が想定形式でなかったとき。発火条件は以下のとおり:
+  - `amount-value` が finite な数値に解釈できない (例: `amount-value="abc"`)。DOM 属性は raw 文字列を保持するが getter / Core 同期値は `null` に collapse するため、subscription 側でズレを検知できるよう警告する。負の値も同じ。
   - `mode` が `"payment"` / `"setup"` / 空文字 / unset 以外 (例: `mode="subscription"`)。getter は `"payment"` にフォールバックするが、属性値とのズレを警告する。
-  - `publishable-key` が `pk_` で始まらない (例: 秘密キー `sk_live_...` の mispaste)。prepare() は別途 reject するが、診断ループ短縮のため早期に警告する。
+  - `publishable-key` が `pk_` で始まらない (例: 秘密キー `sk_live_...` の mispaste)。prepare() は別途 reject し、`error` にも理由を立てるが(auto-prepare でも同じ)、診断ループ短縮のため早期に警告する。
+  - `return-url` のスキームが http(s) でない(`javascript:` など。値は載せず、未設定として扱う)。
+  - redirect の戻りの URL で、同じパラメータが重複している、または payment と setup の両方の組がある(§4)。
   
   `detail: { field, value?, message }`。`value` は raw 属性文字列だが、機微な属性 (現状 `publishable-key`) では意図的に omit する — 明らかに誤った値であっても本物の `sk_live_...` 秘密キーである可能性があり、warning フレームに乗せると observability sink へ秘密が再伝搬してしまうため。新たに機微フィールドを追加する場合も同じ判断を踏襲する。
-- `stripe-checkout:unknown-status` — Stripe.js confirm 結果または retrieve の `status` が既知ユニオン外だったとき、あるいは Stripe.js が `{ paymentIntent, setupIntent, error }` いずれも返さない malformed レスポンスを返したとき。`detail: UnknownStatusDetail = { source, intentId, mode, status, reason? }`。`source` で派生を識別: `"shell-confirm"` (Shell `_applyIntentOutcome` default) / `"shell-malformed"` (Stripe.js 異常応答) / `"core"` (Core `_reconcileFromIntentView` default, retrieve 由来)。webhook 権威に委ねる運用のためエラーとは扱わないが、webhook 未配送時のタイムアウト / エスカレーション判断に使える
-- `stripe-checkout:missing-return-url-warning` — `submit()` 到達時点で `return-url` 未設定かつ `mode="payment"` だった場合に一度だけ発火 (prepare ライフサイクルごとに再武装)。redirect を要する PM (3DS cards, Konbini, wallets, Klarna, 等) では confirm 時に Stripe.js が throw する
+- `stripe-checkout:unknown-status` — Stripe.js confirm 結果または retrieve の `status` が §4 の対応表に無かったとき、あるいは Stripe.js が `{ paymentIntent, setupIntent, error }` いずれも返さない malformed レスポンスを返したとき。`detail: UnknownStatusDetail = { source, intentId, mode, status, reason? }`。`source` で派生を識別: `"shell-confirm"` (Shell `_applyIntentOutcome` default) / `"shell-malformed"` (Stripe.js 異常応答) / `"core"` (Core `_reconcileFromIntentView` default, retrieve 由来)。webhook 権威に委ねる運用のためエラーとは扱わないが、webhook 未配送時のタイムアウト / エスカレーション判断に使える
+- `stripe-checkout:missing-return-url-warning` — `submit()` 到達時点で `return-url` が未設定だった場合に一度だけ発火 (prepare ライフサイクルごとに再武装)。setup モードでも発火する(iDEAL、Bancontact、SEPA などは setup でも redirect する)。`detail: { mode, message }`。redirect を要する PM (3DS cards, Konbini, wallets, Klarna, 等) では confirm 時に Stripe.js が throw する
 - `stripe-checkout:dispose-warning` — remote モードの disconnect 時 best-effort cleanup (`cancelIntent` / `reset` / `unbind` / `proxy.dispose` / `ws.close`) が失敗したときに、`detail: { phase, error }` で通知。要素は DOM-detached 直前のため、`el.addEventListener` で先行登録された listener (テスト / オブザーバビリティ) のみが受け取る
 
 **Core (`StripeCore` の EventTarget) 経由で dispatch されるもの:**
 - `stripe-checkout:webhook-deduped` — 同一 `event.id` の webhook が dedup window でスキップされたとき、および処理中の最初の配送を待った重複が、その成功を受けて resolve するとき(§6.2「処理中の重複」)。`detail: { eventId, type }`
-- `stripe-checkout:webhook-warning` — `fatal: false` で登録された webhook handler が throw したとき。`detail: { error, event }`
+- `stripe-checkout:webhook-warning` — `fatal: false` で登録された webhook handler が throw したとき。`detail: { error, eventId, type }`(`eventId` は文字列でなければ `null`)。event の本体は載せない。PaymentIntent の全体、つまり `client_secret` を含むからである(§5.2 / §9.2)
+- `stripe-checkout:server-error` — `IntentBuilder` か provider の呼び出しが失敗したとき。`detail: ServerErrorDetail = { operation, error, mode, intentId }`。`operation` は `"buildIntent"` / `"createIntent"` / `"retrieveIntent"` / `"cancelIntent"`、`error` は元の例外、`intentId` は intent がまだ無ければ `null`。結果に影響しない best-effort の呼び出し(`paymentMethod` の補完、`processing` の照会、孤児の取り消し)の失敗も含む。ブラウザにはサニタイズ後の `error` しか届かないので、運用者はこれをログに流す(§6.3.1)
 - `stripe-checkout:authorizer-error` — `registerResumeAuthorizer` が登録した authorizer が throw したとき。`detail: { error, intentId, mode }` (server-side 運用者向け; 生例外は wire には流さず denial として扱う)
 - `stripe-checkout:unknown-status` — Core 側の `_reconcileFromIntentView` が未知 Stripe status を観測したとき。`detail: { source: "core", intentId, mode, status }`。retrieve の `status` が文字列でなかった場合(custom provider の数値・object・`null`・欠落など)は、その値を detail に載せず `status: ""` とし、`reason: "retrieveIntent returned a non-string status (<型名>)."`(型名は `number` / `object` / `array` / `null` / `undefined` など)を付ける。local モードではこの detail が要素の CustomEvent として観測されるため、provider の値そのものは入れない
+
+remote モードでは、Core 経由のイベントのうち property のイベント以外はブラウザに届かない。dispose 済みの Core はどれも出さない。
+
+**listener の中の例外と再入**: Core(Node の `EventTarget`)に付けた listener が throw すると、Node では `uncaughtException` になり、既定ではプロセスが終了する。Core の処理は続くが、listener の中で捕まえること。`stripe-checkout:error` の listener から直接 `prepare()` を呼ぶと、原因が続く限り上限なく繰り返す。やり直しには間隔と上限をアプリで付ける。
 
 `error` は `-changed` サフィックスを持たない (Core の `wcBindable.properties` 宣言と一致)。`-warning` 接尾辞は「UI を壊さない補足情報」の共通ファミリー (`appearance-warning` / `webhook-warning` / `missing-return-url-warning` / `dispose-warning` / `input-warning`)。
 
@@ -571,22 +642,25 @@ Stripe.js の契約上、`confirmPayment` / `confirmSetup` の戻り値は `{ pa
 
 要素 DOM 削除時、Shell は以下の順序で graceful shutdown を行う:
 
-1. `_markSupersede(true)` で parked prepare を中止マーク
+1. `_markSupersede(true)` で parked prepare を中止マークし、進行中の prepare / submit を手放す(§5.4)
 2. `_teardownElements()` で Stripe Elements iframe を同期破棄
 3. remote モードの場合:
   - 現 proxy/ws ハンドルをローカル変数にキャプチャ
   - インスタンスフィールドを即時 null 化(rapid reconnect 対応)
-  - 非同期 cleanup で: in-flight prepare 待機 → (known orphan id があれば) `cancelIntent` → `reset` RPC → unbind → proxy dispose → ws close
+  - 非同期 cleanup で: in-flight prepare 待機 → (孤児の intent があれば) `cancelIntent` → `reset` RPC → unbind → proxy dispose → ws close。どの RPC にも期限があるので(§8)、サーバーが答えなくても WebSocket は閉じる
 
-3 の即時 null 化により、同期的 `removeChild` + `appendChild` の連続呼び出しでも
-`connectedCallback` が新セッションを起動できる。
+**取り消すのは、誰も確定していない intent だけである**(MUST)。confirm を一度でも呼んだ intent と、resume した intent は、利用者の支払いであって孤児ではない。要素を外しても(`publishable-key` を変えても)取り消さない。Stripe は `requires_capture`(与信済みの manual capture)と `requires_action`(店頭払いの番号など)の取り消しを受け付けるので([Cancel a PaymentIntent](https://docs.stripe.com/api/payment_intents/cancel))、取り消すと、完了画面へ移っただけで支払いが無効になる。確定した後の intent を取り消すには、アプリが `abort()` を呼ぶ。
+
+1 の手放しと 3 の即時 null 化により、同期的 `removeChild` + `appendChild` の連続呼び出しでも
+`connectedCallback` が新セッションを起動し、フォームを出せる(決着のついていない支払いがあれば、先にそれを確かめる。§5.4)。
+
+local モードでは Core を `reset()` して参照を手放す。intent は取り消さない。もう一度 DOM に戻しても Core はつながっていないので、アプリが `attachLocalCore()` を呼ぶ。
 
 旧接続は非同期 cleanup が unbind するまで bind されたままだが、その接続から届く `update` は値にもイベントにも反映しない(`bind()` のコールバックは、自分の接続が現在の接続でなければ何もしない)。再接続した後に旧接続の `cancelIntent` / `reset` の結果(`status: "idle"`、`intentId: null` など)や旧 Core の `error` が届いても、新しい接続の値を上書きしたり `-changed` / `stripe-checkout:error` を dispatch したりすることはない。
 
-既知の制約: `requestIntent` RPC in-flight 中に disconnect が起きると、
-Core が作成した intent が Stripe 自然 expiry まで残存する可能性がある。
-Core の `reset` は Stripe API cancel を叩かない設計であるため。実害はないが
-stale row が気になるアプリは DOM 削除前に `await el.abort()` を呼ぶ。
+`requestIntent` RPC in-flight 中に disconnect が起きたときは、応答を待ち、届いた intent を古い接続の上で取り消してから接続を閉じる。
+既知の制約: 応答が期限までに届かなければ、intent は Stripe 自然 expiry まで残存する可能性がある。
+誰も確定していないので請求は起きない。
 
 ### 7.6 Static observability hooks
 
@@ -602,7 +676,8 @@ Shell クラス (`Stripe`) はモジュール realm 共有の static 注入点�
   disconnect の `_disposeRemoteWithBestEffortReset`、`abort()` の `_teardownElements`
   と `cancelIntent` (phase `cancelIntent`)、`reset()` と、cancel する intent が無いときの `abort()` が呼ぶ Core の
   `reset` (phase `reset`。local モードで Core の `reset()` が同期的に throw した場合、たとえば dispose 済みの Core も同じ)、
-  submit 後の `reportConfirmation` (phase `report-confirmation`)、孤児 intent の `cancelIntent` / `reset` 等) で発生した例外の観測 sink を差し替える。これらの失敗は
+  submit 後の `reportConfirmation` (phase `report-confirmation`。confirm の直前の `confirming` の報告は phase `report-confirming`)、
+  `reset()` / `abort()` の後に成立した支払い (phase `late-confirmation`)、孤児 intent の `cancelIntent` / `reset` 等) で発生した例外の観測 sink を差し替える。これらの失敗は
   呼び出したメソッド(`submit()` / `abort()` / `reset()` など)の結果を変えないため呼び出し元へは伝播しない(`abort()` は reject しない)が、黙って捨てずに必ず logger へ流す。シグネチャは `(phase: string, error: unknown) => void`。
   default は no-op。`stripe-checkout:dispose-warning` がバブルできない (要素が DOM-detached
   済み) 状況でも production observability に流すための fanout。logger が throw しても
@@ -630,6 +705,8 @@ provider が返す値も Core が組み立て直してから observable に載�
 
 **エラーの伝達**: コマンドが reject したとき、throw envelope は `name` / `message` に加えて、remote 0.10 以降は producer が付けた文字列 `code` も運ぶ(`WC_BINDABLE_` 接頭辞の application code は `WC_BINDABLE_REMOTE_THROW` に置換される)。`stack` / `cause` は remote 0.11 以降、サーバーが `RemoteShellProxy` に `includeStack` / `includeCause` を指定したときだけ載る。非 `Error` の throw は `name: "NonErrorThrow"` の `Error` として届く。`declineCode` / `type` は envelope に乗らないため、完全な `StripeError` は Core が throw の直前に publish する `error` の `update`(§8.2)から読む。Shell は受け取った `code` を Stripe taxonomy(小文字のみ)で allowlist するので、remote 層が合成する大文字の `WC_BINDABLE_*` / `WCB_REMOTE_*` code が `el.error.code` に現れることはない。
 
+**RPC の期限**: Stripe の応答を待つ RPC(`requestIntent`、`reportConfirmation`、`cancelIntent`、`resumeIntent`)の期限は 60 秒、`reset` と入力の `setWithAck` は remote の既定(30 秒)である。期限が切れると `WC_BINDABLE_TIMEOUT` で reject する。`requestIntent` が期限切れになったら、Shell は Core に `reset` を送り、後からできた intent を Core に取り消させる。期限が切れたことは、サーバーや Stripe が処理しなかったことを意味しない。stripe-node の既定は 1 回 80 秒、再試行 2 回なので、サーバー側ではまだ処理が続いていることがある。早く諦めさせたいときは、stripe-node の `timeout` と `maxNetworkRetries` を短くする。`stripe.confirmPayment` 自体には期限を設けない(3DS の画面で利用者が操作しているため)。local モードの呼び出しにも期限はない。
+
 **RPC の失敗の報告(送信時点の窓)**: Shell が Core に送る RPC のうち、失敗を `el.error` に報告するもの(`prepare()` の `requestIntent`、3DS 復帰の `resumeIntent`、入力の `setWithAck`)は、送信の直前に「窓」(その接続と、その時点までに Core が publish した `error` の数、Shell が報告した WebSocket 切断の数)を取る。reject を受けたら次の規則で報告者を決め、1 つの失敗につき `stripe-checkout:error` を 1 回だけ dispatch する:
 
 1. 送信後に**同じ接続で** Core が non-null の `error` を publish しており、かつ reject が remote 層の失敗でない → その publish が今回の失敗の報告である。`bind()` のミラーが `declineCode` / `type` を含む完全形で既に 1 回 dispatch しているので、Shell は何もしない(Core は `_setError` で publish してから throw し、producer は `update` を `throw` より先に送るので、reject が届いた時点でミラーは適用済み)。
@@ -641,6 +718,8 @@ provider が返す値も Core が組み立て直してから observable に載�
 
 local モード(`attachLocalCore`)にはミラーも接続も無いので、窓は常に「publish なし」と答え、Shell の報告は従来と変わらない。RPC を伴わない Shell 側の失敗(Stripe.js のロード・Elements の mount・confirm の throw、WebSocket の初期化失敗)も、常に Shell が報告する。
 
+confirm が返したエラー(カードの拒否など)は、Shell がその場で `el.error` に立てて 1 回 dispatch し、続けて Core に報告する。Core が publish する同じ内容の `error` は値だけを引き継ぎ、もう一度は dispatch しない(remote)。
+
 best-effort の RPC(submit 後の `reportConfirmation`、孤児 intent の `cancelIntent`、`abort()` の `cancelIntent`、`reset`)は、どちらのモードでも reject を `el.error` に報告しない(`reportConfirmation`、孤児 intent と `abort()` の `cancelIntent`、`reset` は `Stripe._logger` に流す。§7.6)。Core がそれらの呼び出しで `error` を publish した場合は、ミラー(remote)または Core 自身の dispatch(local)が 1 回だけ報告する。上の規則により、その publish が後続の別の RPC の失敗の報告と取り違えられることはない。
 
 3DS resume の失敗分類(§4「resume 失敗の分類」)は、reject の `code` か、規則 1 で今回の失敗の報告と判定された `error` の `code` だけを使う。初期 `sync` が運ぶ値も、remote 層の失敗の窓に入った別の呼び出しの publish も使わない。
@@ -651,12 +730,13 @@ best-effort の RPC(submit 後の `reportConfirmation`、孤児 intent の `canc
 
 - `requestIntent` — `args: [{ mode: "payment"|"setup", hint: { amountValue?, amountCurrency?, customerId? } }]` → `return.value: { intentId, clientSecret, mode, amount?: { value, currency } }`
   - `hint` は助言扱い(SPEC §9.3)。Shell は値の無い欄(対応する属性が未設定)をキーごと省略する。Core は欠けた欄ごとにインスタンスの入力値(`core.amountValue` / `core.amountCurrency` / `core.customerId`)で補ってから `IntentBuilder` に渡す。
-  - `return.value` は provider の戻り値をそのまま返すのではなく、Core が組み立て直した値。`mode` は検証済みのリクエスト mode。`amount` は payment mode で provider が §8.2 の規則に合う値を返したときだけ `{ value, currency }` の 2 欄で組み立てて載せ、無いか合わなければキーごと省略する(setup mode では常に省略)。`value` は最小通貨単位の整数。
+  - `return.value` は provider の戻り値をそのまま返すのではなく、Core が組み立て直した値。`mode` は検証済みのリクエスト mode。`amount` は payment mode で provider が §8.2 の規則に合う値を返したときだけ `{ value, currency }` の 2 欄で組み立てて載せ、無いか合わなければキーごと省略する(setup mode では常に省略)。`value` は最小通貨単位。`StripeSdkProvider` は正の整数しか作成に使わないが、Core が確かめるのは有限の number であることだけである(§8.2)。
 - `reportConfirmation` — `args: [{ intentId, outcome, paymentMethod?, error? }]` → `return.value: undefined`
-  - `outcome: "succeeded" | "requires_action" | "processing" | "failed"` — `processing` は Stripe が非同期決済(bank debit 等)で返す状態で、Core は `processing` 分岐で `retrieveIntent` を一度叩いた後 webhook 経由の終局を待つ。
+  - `outcome: "confirming" | "succeeded" | "requires_action" | "processing" | "failed"` — `confirming` は結果ではなく、Shell が confirm を呼ぶ直前に送る知らせである。Core は `status = "processing"` / `loading = true` にし、前の `error` を消す(provider は呼ばない)。これを知らない 0.3 以前の Core は reject するが、Shell は logger に流すだけで続ける。`processing` は Stripe が非同期決済(bank debit 等)で返す状態で、Core は `processing` 分岐で `retrieveIntent` を一度叩いた後 webhook 経由の終局を待つ。
   - `paymentMethod?: { id, brand, last4 }` — `confirmPayment` の戻りが expand 済み object のときのみ Shell が同梱。id 文字列のみの場合は omit し、Core の succeeded 分岐が server-side retrieve で補完する(§6.4)。
   - `error?: { code?, declineCode?, message, type? }` — `outcome: "failed"` 時に `StripeError` の sanitized 形で同梱。`failureCode` のような flat 文字列ではない。`message` のみ必須で、Stripe.js が返さなかった欄・allowlist で落ちた欄はキーごと省略する。
 - `cancelIntent` — `args: [intentId: string]` → `return.value: undefined`
+  - 今の intent の id でなければ reject し、Stripe は呼ばない。支払いが `succeeded` の intent の取り消しを Stripe が断ったときは reject するが、`error` は publish しない(支払いの失敗ではないため)。
   - 引数は intent id 文字列そのもの(オブジェクトで包まない)。PaymentIntent は Stripe の cancel を叩く。SetupIntent はデフォルトでは Core 側の状態 reset のみ(コスト最適化)だが、`new StripeCore(provider, { cancelSetupIntents: true })` を指定し、provider が `cancelSetupIntent(id)` を実装していれば `setupIntents.cancel` を呼ぶ。
 - `resumeIntent` — `args: [intentId: string, mode: "payment"|"setup", clientSecret: string]` → `return.value: undefined`
   - 3DS redirect 戻り時に Shell が呼ぶ。`clientSecret` は Stripe の redirect URL から抽出した所有権証明として必須(§9.2 / §2.6 authorization model)。
@@ -702,7 +782,7 @@ best-effort の RPC(submit 後の `reportConfirmation`、孤児 intent の `canc
 
 | secret | 存在してよい場所 | 禁止 |
 |---|---|---|
-| `STRIPE_SECRET_KEY` | サーバー Core の constructor / Provider 内部のみ | Shell、wire、ログ、error.message |
+| `STRIPE_SECRET_KEY` | サーバー Core の constructor / Provider 内部のみ | Shell、wire、ログ、error.message(Stripe が伏せ字にしたものも含む) |
 | webhook signing secret | 同上 | 同上 |
 | `clientSecret` | Shell の private field、Elements への引数 | bindable surface、`data-wcs`、ログ、URL のクエリ(redirect 後の戻りは Stripe 正規仕様の範囲内) |
 | PaymentMethod 生データ | Stripe Elements iframe 内のみ | `stripe-checkout` コード全体 |
@@ -715,22 +795,24 @@ auth0-gate における token 非露出と同じ哲学。
 - `_userContext` (認証済みユーザーコンテキスト)
 - `_provider` (`STRIPE_SECRET_KEY` を間接的に保持する `IStripeProvider` 実装への参照)
 
-マルチテナントサーバで tenant 単位に Core を生成 / 破棄する運用で、disposed Core への stray reference が残っても heap dump に secret が載らないことを保証する。`_target` (`EventTarget`) は secret を持たないため保持継続 (late-dispatch の target を維持)。`_disposed` flag が全 public command の入口で `raiseError` するため、null 化された `_provider` が誤って dereference される経路は閉じている。
+登録された `IntentBuilder`、authorizer、webhook handler と、dedup window も消す。dispose のときに進行中だった呼び出しは、自分が始めたときの provider への参照を、その呼び出しが終わるまで持つ。作成の途中で dispose された intent を取り消すためである。
+
+マルチテナントサーバで tenant 単位に Core を生成 / 破棄する運用で、disposed Core への stray reference が残っても heap dump に secret が載らないことを保証する。`_target` (`EventTarget`) は secret を持たないため保持継続 (late-dispatch の target を維持)。`_disposed` flag が全 public command と register の入口で `raiseError` し(入力の setter は黙って無視する)、await をまたぐ呼び出しは始めに取った参照を使うため、null 化された `_provider` が誤って dereference される経路は閉じている。
 
 ### 9.3 Your Responsibilities
 
 - **WebSocket の認証**: session cookie or bearer を upgrade 時に検証。未認証接続からの `createIntent` を許さない。
 
-  **Core の wcBindable surface は wire に直接露出している**: `StripeCore.wcBindable.commands` には `requestIntent` / `reportConfirmation` / `cancelIntent` / `resumeIntent` / `reset` の 5 つが並び、Shell が内部的に叩く RPC がそのまま remote proxy 経由で wire にも公開される。Shell の public 4 コマンド (`prepare` / `submit` / `reset` / `abort`) は **ブラウザ側のエレメント API** であって wire プロトコルではない ─ 認証されていない(あるいは認証された別ユーザーの) WebSocket から `reportConfirmation({ intentId: "pi_victim", outcome: "succeeded" })` を直打ちされる攻撃面は残る。Core が更新するのは observable state のみで実際の入金判定は webhook ハンドラ + DB 整合性で行うため決済事故には直結しないが、`cancelIntent` / `resumeIntent` は実害 (他ユーザー intent の cancel や hydrate) があるため、WebSocket セッションのユーザー識別 + `UserContext` に基づく intent 所有権チェック (`registerResumeAuthorizer`、または IntentBuilder 内で `metadata.userId` を set しておく) が必須。
+  **Core の wcBindable surface は wire に直接露出している**: `StripeCore.wcBindable.commands` には `requestIntent` / `reportConfirmation` / `cancelIntent` / `resumeIntent` / `reset` の 5 つが並び、Shell が内部的に叩く RPC がそのまま remote proxy 経由で wire にも公開される。Shell の public 4 コマンド (`prepare` / `submit` / `reset` / `abort`) は **ブラウザ側のエレメント API** であって wire プロトコルではない ─ 認証されていない(あるいは認証された別ユーザーの) WebSocket から `reportConfirmation({ intentId: "pi_victim", outcome: "succeeded" })` を直打ちされる攻撃面は残る。Core が更新するのは observable state のみで実際の入金判定は webhook ハンドラ + DB 整合性で行うため決済事故には直結しないが、`cancelIntent` はその Core の今の intent しか取り消せず、`resumeIntent` は `client_secret` の知識を要求するので、接続ごとに Core を作っていれば(§6.2)、他ユーザーの intent には届かない。1 つの Core を共有すると、この前提が崩れる。`client_secret` の漏洩にも備えるなら、IntentBuilder で `metadata.userId` を set し、`registerResumeAuthorizer` で `UserContext` と照合する。
 - **`registerIntentBuilder` でサーバー側 amount 算出**: Shell からの `amountValue` / `amountCurrency` は**ヒント**であり、カート / 商品 DB / 割引計算の結果をサーバーが最終決定する。Shell 値をそのまま渡すと、ブラウザから金額改竄ができる。
 - **Webhook endpoint の raw body 保全**: body-parser が JSON parse する前に生文字列を確保(Express なら `express.raw({ type: 'application/json' })`)。parse 後に再 stringify した body は署名検証に通らない。
-- **Idempotency key の付与**: 同一ユーザーからの連続 `requestIntent` に対し idempotency を保つ(Stripe 側の idempotency-key を使う or アプリ側でレート制限)。
-- **Error sanitization**: Stripe が返す `code` / `decline_code` はそのまま返してよいが、Stripe の内部 error message、stack trace、PaymentIntent オブジェクト全体を error.message に入れて wire に流さない。
+- **Idempotency key と二重の支払い**: key は試行ごとに変える(§6.3)。支払い済みのカートには `IntentBuilder` が intent を作らないようにする。同一ユーザーからの連続 `requestIntent` は、アプリ側でレート制限する(そのたびに Stripe に intent ができる)。
+- **Error sanitization**: Stripe が返す `code` / `decline_code` はそのまま返してよいが、Stripe の内部 error message、stack trace、PaymentIntent オブジェクト全体を error.message に入れて wire に流さない。Core は自分の呼び出しについてはこれを守る(§6.3.1)。アプリが足す経路も同じにする。`stripe-checkout:server-error` を購読して、元の例外をサーバー側で記録する。
 - **User 分離**: `registerIntentBuilder` に渡る `UserContext` は認証済み前提。ここで customer / metadata を他ユーザーのものに向けない検証を行う。
-- **Remote 切断時の再接続はアプリ側責務**: `<stripe-checkout>` の remote モード (`config.remote.enableRemote === true`) は `new WebSocket(url)` を 1 回だけ張り、`error` / `close` いずれかで `_disposeRemote` して Shell を transport 不能状態に確定させる。**自動再接続は行わない**。モバイル端末の回線瞬断 / サーバ rolling deploy / LB idle timeout 等で切断された後、ユーザーが `submit()` を叩くと proxy が null の `raiseError` 経路に落ちる。復旧は以下のいずれか:
+- **Remote 切断時の再接続はアプリ側責務**: `<stripe-checkout>` の remote モード (`config.remote.enableRemote === true`) は `new WebSocket(url)` を 1 回だけ張り、`error` / `close` いずれかで `_disposeRemote` して Shell を transport 不能状態に確定させる。**自動再接続は行わない**。モバイル端末の回線瞬断 / サーバ rolling deploy / LB idle timeout 等で切断された後、ユーザーが `submit()` を叩いても、フォームが残っていても confirm は呼ばれず、`no core attached.` で reject する(カードだけが請求されるのを防ぐ)。復旧は以下のいずれか:
 
-  1. 切断 event (`stripe-checkout:error` with `code: "transport_unavailable"`) を listen し、アプリ側で element を `removeChild` → `appendChild` で再マウント (推奨)。この event は切断 1 回につき 1 回だけ dispatch され、切断で reject された進行中の RPC が別の `stripe-checkout:error` を足すことはない(§8)。
-  2. ページ全体を reload する。
+  1. 切断 event (`stripe-checkout:error` with `code: "transport_unavailable"`) を listen し、アプリ側で element を `removeChild` → `appendChild` で再マウント (推奨)。**同じインスタンスを付け直すこと。** confirm の途中で切れていた場合、要素は先にその支払いの決着を確かめ、二重の支払いを防ぐ(§5.4「決着のついていない支払い」)。新しいインスタンスはそれを知らない。この event は切断 1 回につき 1 回だけ dispatch され、切断で reject された進行中の RPC が別の `stripe-checkout:error` を足すことはない(§8)。
+  2. ページ全体を reload する。要素の記憶は失われるので、サーバーで支払い済みのカートを見分けられる場合に限る。
   3. 将来的に `reconnect-on-close="true"` 等の opt-in 属性が提供される可能性はあるが v1 では実装しない。
 
   ポリシー: 自動再接続を Shell に埋めると、(a) 指数 backoff / jitter 等の選択がアプリに押し付けられ、(b) 接続中の `_preparePromise` / `_submitPromise` の扱いが s3-uploader 側 presign と整合せず、(c) 無限リトライで Stripe API を叩き続けるリスクが発生する。アプリが明示的に再マウントする方が副作用を観察しやすい。
@@ -745,7 +827,7 @@ auth0-gate における token 非露出と同じ哲学。
 | replay attack(webhook) | Stripe の `timestamp` 検証(provider 層で実施) |
 | clientSecret 漏洩 | observable / wire 非露出(resume の引数として一度だけ通るが保存せず)、Shell private 保持 |
 | 認証バイパス(他ユーザーの決済) | WebSocket 認証 + `UserContext` に基づく builder 検証 |
-| 他人の intent を URL で resume / cancel | resume は `clientSecret` 知識を所有権証明として要求(Stripe 自身の authorization model)。bare intent id だけでは通さない。追加で `registerResumeAuthorizer` による metadata/tenant 検証を推奨 |
+| 他人の intent を URL で resume / cancel | resume は `clientSecret` 知識を所有権証明として要求(Stripe 自身の authorization model)。bare intent id だけでは通さない。cancel はその Core の今の intent に限る。追加で `registerResumeAuthorizer` による metadata/tenant 検証を推奨 |
 
 ---
 
@@ -764,7 +846,7 @@ auth0-gate における token 非露出と同じ哲学。
 ## 11. Package Layout(実装時)
 
 ```
-packages/stripe/
+stripe/
   SPEC.md                       (this document)
   README.md                     (quick start / install / API ref)
   package.json                  @csbc-dev/stripe
@@ -772,11 +854,15 @@ packages/stripe/
     core/StripeCore.ts
     components/Stripe.ts        (<stripe-checkout> HTMLElement)
     providers/StripeSdkProvider.ts  (IStripeProvider, stripe-node wrap)
+    internal/                   (Core / Shell 共通の小さな helper)
     config.ts
     types.ts
+    bootstrapStripe.ts          (要素の登録と設定)
+    registerComponents.ts
     index.ts                    (browser barrel)
-  src/server.ts                 (server barrel, no HTMLElement)
-  src/auto/                     (auto-register)
+    server.ts                   (server barrel, no HTMLElement)
+  docs/                         (検証の記録)
+  examples/
   __tests__/                    (vitest)
   tests/                        (playwright e2e, Elements mount 検証)
 ```
