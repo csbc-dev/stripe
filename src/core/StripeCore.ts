@@ -96,6 +96,9 @@ function isRetrievedIntentView(value: unknown): value is RetrievedIntentView {
  */
 const NO_INTENT_VIEW_MESSAGE = "[@csbc-dev/stripe] provider.retrieveIntent did not return an intent view object.";
 
+/** Message of a resume whose authorizer threw. No `code`, for the same reason. */
+const RESUME_AUTHORIZER_FAILED_MESSAGE = "[@csbc-dev/stripe] the resume authorizer failed; the resume was not authorized.";
+
 /**
  * The type of a value, for a diagnostic that must not carry the value
  * itself (`stripe-checkout:unknown-status` detail). `null` and arrays get
@@ -329,8 +332,16 @@ export class StripeCore extends EventTarget {
     id: string;
     mode: StripeMode;
     generation: number;
+    /** The browser has called confirm and will report how it ended. */
+    confirming?: boolean;
   } | null = null;
   private _generation: number = 0;
+  /**
+   * Advances with every report and every folded webhook. A lookup at the
+   * provider compares it across its await: whatever came in meanwhile is newer
+   * than the view the lookup returns.
+   */
+  private _facts: number = 0;
   /**
    * The intent a `resumeIntent` call is authorizing. `_activeIntent` is set
    * only once the resume is authorized, so a webhook for this intent that
@@ -884,10 +895,16 @@ export class StripeCore extends EventTarget {
    * Land on `failed` with an `error`. Stripe gives no reason for an intent
    * that was canceled without a failed attempt; the generic message then keeps
    * `failed` from standing next to `error === null`. An error already shown
-   * for this intent is kept.
+   * for this intent is kept, also against the same error in other words: the
+   * browser reports a decline in the customer's language, the webhook in
+   * English. Never takes back `succeeded` (SPEC §4).
    */
   private _setFailed(lastError: unknown): void {
-    if (lastError) this._setError(this._sanitizeError(lastError));
+    if (this._status === "succeeded") return;
+    const err = lastError ? this._sanitizeError(lastError) : null;
+    const shown = this._status === "failed" ? this._error : null;
+    const same = !!err?.code && err.code === shown?.code && err.declineCode === shown.declineCode && err.type === shown.type;
+    if (err && !same) this._setError(err);
     else if (this._error === null) this._setError(this._sanitizeError(undefined));
     this._setStatus("failed");
     this._setLoading(false);
@@ -1236,6 +1253,8 @@ export class StripeCore extends EventTarget {
    * Status transitions follow SPEC §4:
    *   confirming      → `status = "processing"`: the Shell is about to call
    *                     confirm (sent before it, no provider call here)
+   *   unknown         → the confirm's answer was lost: ask the provider, and
+   *                     fail only if the payment did not go through
    *   succeeded       → `status = "succeeded"`, paymentMethod populated (from
    *                     the report, or by a lookup that follows)
    *   processing      → `status = "processing"`, poll the provider to reach
@@ -1263,6 +1282,23 @@ export class StripeCore extends EventTarget {
     if (active.id !== report.intentId) return;
     const gen = active.generation;
     const paid = this._status === "succeeded";
+    active.confirming = report.outcome === "confirming";
+    const facts = ++this._facts;
+    // Reads the intent for a report whose outcome is still open. `undefined`
+    // when there is nothing to do with the answer: another command took over, or
+    // a newer report or webhook has set the status, which only a success tops.
+    const lookUp = async (): Promise<{ view: RetrievedIntentView | null } | undefined> => {
+      let view: unknown;
+      try {
+        view = await this._provider.retrieveIntent(active.mode, active.id);
+      } catch (e: unknown) {
+        this._reportServerError("retrieveIntent", e, active.mode, active.id);
+      }
+      if (gen !== this._generation) return undefined;
+      const answer = isRetrievedIntentView(view) ? view : null;
+      const success = answer?.status === "succeeded" || answer?.status === "requires_capture";
+      return facts === this._facts || success ? { view: answer } : undefined;
+    };
 
     switch (report.outcome) {
       case "confirming": {
@@ -1271,6 +1307,19 @@ export class StripeCore extends EventTarget {
         this._setError(null);
         this._setStatus("processing");
         this._setLoading(true);
+        return;
+      }
+      case "unknown": {
+        if (paid) return;
+        this._setStatus("processing");
+        this._setLoading(true);
+        const answer = await lookUp();
+        if (!answer) return;
+        const { view } = answer;
+        // Not charged, or no answer either. The form is still there, and a
+        // retry confirms the same intent, so it cannot charge twice.
+        if (!view || view.status === "requires_payment_method" || view.status === "canceled") this._setFailed(report.error ?? {});
+        else this._reconcileFromIntentView(active.mode, view);
         return;
       }
       case "succeeded": {
@@ -1299,6 +1348,7 @@ export class StripeCore extends EventTarget {
       }
       case "requires_action": {
         if (paid) return;
+        this._setError(null);
         this._setStatus("requires_action");
         this._setLoading(false);
         return;
@@ -1323,23 +1373,18 @@ export class StripeCore extends EventTarget {
       }
       case "processing": {
         if (paid) return;
+        this._setError(null);
         this._setStatus("processing");
         this._setLoading(true);
         // Poll once now so a terminal state arriving before the webhook does
         // not get wedged. Best-effort: webhook path remains authoritative
-        // for the actual DB writes via registered handlers.
-        try {
-          const view: unknown = await this._provider.retrieveIntent(active.mode, active.id);
-          if (gen !== this._generation) return; // superseded during await
-          // A result that is not an intent view is no answer: change
-          // nothing, exactly like a retrieve that threw — status stays
-          // `processing` / loading=true and the webhook decides. It is not
-          // an unknown *status* (there is none to report).
-          if (isRetrievedIntentView(view)) this._reconcileFromIntentView(active.mode, view);
-        } catch (e: unknown) {
-          // The webhook or the next confirmation will resolve it.
-          this._reportServerError("retrieveIntent", e, active.mode, active.id);
-        }
+        // for the actual DB writes via registered handlers. No answer (a
+        // failed retrieve, or a result that is not an intent view) changes
+        // nothing: status stays `processing` and the webhook or the next
+        // confirmation decides. It is not an unknown *status* either (there
+        // is none to report).
+        const view = (await lookUp())?.view;
+        if (view) this._reconcileFromIntentView(active.mode, view);
         return;
       }
       default: {
@@ -1423,10 +1468,12 @@ export class StripeCore extends EventTarget {
         break;
       case "requires_action":
       case "requires_confirmation":
+        this._setError(null);
         this._setStatus("requires_action");
         this._setLoading(false);
         break;
       case "processing":
+        this._setError(null);
         this._setStatus("processing");
         break;
       case "requires_capture":
@@ -1503,11 +1550,19 @@ export class StripeCore extends EventTarget {
    * not worth the extra network round-trip. Apps that want explicit
    * server-side cancel can implement it in their own `IStripeProvider`.)
    *
+   * An intent that Stripe already holds as canceled counts as cancelled: the
+   * answer of an earlier cancel can be lost, and refusing then would leave the
+   * Shell unable to start over.
+   *
    * Bumps the generation so any in-flight confirmation report or webhook
    * update from the canceled intent is dropped by the `gen !== ...` guards
    * elsewhere.
+   *
+   * Resolves to whether the intent can no longer charge. `false` when there is
+   * no active intent: nothing was asked of Stripe, so the caller must not
+   * conclude that a payment it remembers is off.
    */
-  async cancelIntent(intentId: string): Promise<void> {
+  async cancelIntent(intentId: string): Promise<boolean> {
     if (this._disposed) raiseError("StripeCore has been disposed.");
     // `intentId` may arrive over RemoteCoreProxy from a tamperable browser
     // Shell. Reject non-string inputs explicitly — the truthiness check
@@ -1515,7 +1570,7 @@ export class StripeCore extends EventTarget {
     // gate but fail downstream comparisons.
     if (typeof intentId !== "string" || !intentId) raiseError("intentId is required and must be a non-empty string.");
     const active = this._activeIntent;
-    if (!active) return;
+    if (!active) return false;
     if (active.id !== intentId) {
       raiseError(`cancelIntent id mismatch: expected ${active.id}, got ${intentId}.`);
     }
@@ -1526,7 +1581,12 @@ export class StripeCore extends EventTarget {
     // proceeding with the state-clear below would then wipe the NEW
     // session's intentId / amount / paymentMethod / status. Compare
     // generations after the await and bail if they no longer match.
-    const activeGen = active.generation;
+    //
+    // Two marks, because a newer command shows in two steps: `requestIntent`
+    // and `resumeIntent` bump `_generation` at once, but replace
+    // `_activeIntent` only when they are done.
+    const entryGen = this._generation;
+    const provider = this._provider;
     const fail = (e: unknown): Error => {
       this._reportServerError("cancelIntent", e, active.mode, intentId);
       const sanitized = this._sanitizeError(e, "server");
@@ -1534,7 +1594,7 @@ export class StripeCore extends EventTarget {
       // If another requestIntent / reset has already taken over, the
       // user-visible truth is the new session, not our dead intent. Nor is a
       // refused cancel of a payment that went through a failed payment.
-      if (this._activeIntent?.generation === activeGen && this._status !== "succeeded") this._setError(sanitized);
+      if (this._generation === entryGen && this._activeIntent === active && this._status !== "succeeded") this._setError(sanitized);
       // Sanitize the throw too, mirroring `requestIntent` /
       // `resumeIntent`. `_cancelIntent` is invoked by the Shell over
       // RemoteCoreProxy, which serializes thrown `Error` instances by
@@ -1551,27 +1611,28 @@ export class StripeCore extends EventTarget {
         // error and leave ownership intact so the caller can retry or react
         // to incoming reports/webhooks for the same intent. Clearing state
         // before the await would zombify the intent: retries would hit the
-        // `if (!active) return;` early-out and webhooks would stop folding.
-        await this._provider.cancelPaymentIntent(intentId);
+        // `if (!active)` early-out and webhooks would stop folding.
+        await provider.cancelPaymentIntent(intentId);
       } catch (e: unknown) {
-        throw fail(e);
+        if (!(await this._isCanceled(provider, active))) throw fail(e);
       }
-    } else if (this._cancelSetupIntents && this._provider.cancelSetupIntent) {
+    } else if (this._cancelSetupIntents && provider.cancelSetupIntent) {
       try {
-        await this._provider.cancelSetupIntent(intentId);
+        await provider.cancelSetupIntent(intentId);
       } catch (e: unknown) {
-        throw fail(e);
+        if (!(await this._isCanceled(provider, active))) throw fail(e);
       }
     }
-    if (this._activeIntent?.generation !== activeGen) {
-      // Superseded during the cancel await — a fresh session owns the
-      // surface now. Do NOT clobber its state. The pi_OLD cancel did
-      // happen at Stripe (that is what we requested), but the Core-side
-      // lifecycle reset belongs to whoever now holds `_activeIntent`.
-      return;
-    }
-    this._generation++;
+    // Superseded during the cancel await — a fresh session owns the surface
+    // now. Do NOT clobber its state. The pi_OLD cancel did happen at Stripe
+    // (that is what we requested), but the Core-side lifecycle reset belongs
+    // to whoever took over. A `requestIntent` still waiting for its own intent
+    // has not replaced `_activeIntent` yet: drop the canceled one, and leave
+    // the generation alone, or that request would be superseded by this.
+    if (this._activeIntent !== active) return true;
     this._activeIntent = null;
+    if (this._generation !== entryGen) return true;
+    this._generation++;
     // Clear any error left over from a prior failed cancel attempt on this
     // same intent — on the success path the terminal state must be a clean
     // idle, mirroring requestIntent / resumeIntent / reset.
@@ -1581,6 +1642,17 @@ export class StripeCore extends EventTarget {
     this._setPaymentMethod(null);
     this._setIntentId(null);
     this._setAmount(null);
+    return true;
+  }
+
+  /** Whether Stripe holds the intent as canceled, after it refused a cancel. */
+  private async _isCanceled(provider: IStripeProvider, intent: { id: string; mode: StripeMode }): Promise<boolean> {
+    try {
+      const view: unknown = await provider.retrieveIntent(intent.mode, intent.id);
+      return isRetrievedIntentView(view) && view.status === "canceled";
+    } catch {
+      return false; // the refusal itself is what gets reported
+    }
   }
 
   /**
@@ -1631,6 +1703,11 @@ export class StripeCore extends EventTarget {
       // access to any intent.
       raiseError("clientSecret is required for resumeIntent (default-secure authorization).");
     }
+
+    // This Core already shows that this intent was paid, which is final (SPEC
+    // §4). Asking Stripe again could only lose it: the lookup may fail. Nothing
+    // is disclosed either, the caller is already looking at the result.
+    if (this._activeIntent?.id === intentId && this._activeIntent.mode === mode && this._status === "succeeded") return;
 
     this._generation++;
     const gen = this._generation;
@@ -1685,6 +1762,7 @@ export class StripeCore extends EventTarget {
       // surfaces from the throw must still come through the same
       // allowlist as observable `_error`.
       this._reportServerError("retrieveIntent", e, mode, intentId);
+      if (this._succeededDuringResume(gen, intentId, mode)) return;
       throw this._failCommand(gen, this._sanitizeError(e, "server"));
     }
 
@@ -1709,6 +1787,7 @@ export class StripeCore extends EventTarget {
     // constant-time compare opens no timing oracle on the caller's secret.
     // The same `err` feeds `_setError` and the throw (remote reads either).
     if (!isRetrievedIntentView(view)) {
+      if (this._succeededDuringResume(gen, intentId, mode)) return;
       const err: StripeError = { message: NO_INTENT_VIEW_MESSAGE };
       // Same generation guard as the other failure branches below.
       if (gen === this._generation) {
@@ -1769,7 +1848,7 @@ export class StripeCore extends EventTarget {
     // Optional defense-in-depth.
     if (this._resumeAuthorizer) {
       let ok: boolean;
-      let authorizerThrew: unknown = null;
+      let authorizerThrew: { error: unknown } | null = null;
       // Strip `clientSecret` before handing the view to a third-party
       // authorizer. The authorizer's stated purpose is per-user / per-tenant
       // ACL on `intentId` / `metadata` — it does not need the bearer
@@ -1789,16 +1868,13 @@ export class StripeCore extends EventTarget {
         // from an untyped authorizer used to count as a grant.
         ok = (await this._resumeAuthorizer(intentId, mode, authorizerView as unknown as StripeIntentView, this._userContext)) === true;
       } catch (e: unknown) {
-        // Authorizer threw. Normalize to the same `resume_not_authorized`
-        // denial path as an explicit `false` return — a thrown authorizer
-        // must not (a) grant access, nor (b) leak its raw exception
-        // across the wire, where stack traces, DB error messages, and ACL
-        // lookup internals would otherwise reach the Shell and any
-        // observable subscriber. The original error is observable
-        // server-side via the `stripe-checkout:authorizer-error` event on
-        // this Core's target (operators can log it there) — it just does
-        // not cross the remote boundary.
-        authorizerThrew = e;
+        // Authorizer threw. That must neither (a) grant access, nor (b) leak
+        // the raw exception across the wire, where stack traces, DB error
+        // messages, and ACL lookup internals would reach the Shell and any
+        // observable subscriber. The original error is observable server-side
+        // via the `stripe-checkout:authorizer-error` event on this Core's
+        // target (operators can log it there).
+        authorizerThrew = { error: e };
         ok = false;
       }
       if (!ok) {
@@ -1808,30 +1884,40 @@ export class StripeCore extends EventTarget {
           // `stripe-checkout:webhook-warning` for non-fatal webhook handler
           // failures.
           this._target.dispatchEvent(new CustomEvent("stripe-checkout:authorizer-error", {
-            detail: { error: authorizerThrew, intentId, mode },
+            detail: { error: authorizerThrew.error, intentId, mode },
             bubbles: true,
           }));
         }
-        const err: StripeError = {
-          code: "resume_not_authorized",
-          message: "resume rejected by registered authorizer.",
-        };
+        // Both are denials. Only an answer carries the `code`, though: an
+        // authorizer that threw (its database is down) has decided nothing,
+        // and a denial without a `code` can be retried (SPEC §4). With one,
+        // the Shell dropped the redirect URL of a payment that may have gone
+        // through, and offered a new form.
+        const err: StripeError = authorizerThrew === null
+          ? { code: "resume_not_authorized", message: "resume rejected by registered authorizer." }
+          : { message: RESUME_AUTHORIZER_FAILED_MESSAGE };
         if (gen === this._generation) {
           this._setError(err);
           this._setStatus("idle");
           this._setLoading(false);
         }
-        throw Object.assign(new Error(err.message), { code: err.code });
+        throw Object.assign(new Error(err.message), err.code ? { code: err.code } : {});
       }
     }
 
     if (gen !== this._generation) throw this._supersededError("resumeIntent"); // superseded during authorize
 
+    this._activeIntent = { id: intentId, mode, generation: gen };
+    this._setIntentId(intentId);
+
     // A webhook for this intent arrived while it was being authorized. It
     // could not be folded (no active intent yet), and a redelivery would be
     // deduped, so the view taken before it may be stale for good: read again.
-    // Best-effort; the first view stands if this fails.
-    if (resuming.webhookSeen) {
+    // The intent is active by now, so a webhook during THIS read is folded,
+    // and `succeeded` survives the view; the loop covers the other events.
+    // Best-effort; the last view stands if a read fails.
+    for (let reads = 0; resuming.webhookSeen && reads < 3; reads++) {
+      resuming.webhookSeen = false;
       try {
         const fresh: unknown = await provider.retrieveIntent(mode, intentId);
         if (isRetrievedIntentView(fresh)) view = fresh;
@@ -1840,9 +1926,6 @@ export class StripeCore extends EventTarget {
       }
       if (gen !== this._generation) throw this._supersededError("resumeIntent");
     }
-
-    this._activeIntent = { id: intentId, mode, generation: gen };
-    this._setIntentId(intentId);
     this._reconcileFromIntentView(mode, view as RetrievedIntentView);
     // Terminal of the resume call — flip loading off only if the
     // reconciled status is not "processing". A 3DS redirect can land
@@ -1856,6 +1939,18 @@ export class StripeCore extends EventTarget {
     if (this._status !== "processing") {
       this._setLoading(false);
     }
+  }
+
+  /**
+   * A resume of the intent this Core already had active, whose retrieve failed,
+   * while a webhook reported that the payment went through. The webhook is the
+   * answer the resume was after: keep `succeeded` instead of failing over it.
+   */
+  private _succeededDuringResume(gen: number, intentId: string, mode: StripeMode): boolean {
+    if (gen !== this._generation || this._status !== "succeeded" || this._activeIntent?.id !== intentId) return false;
+    this._activeIntent = { id: intentId, mode, generation: gen };
+    this._setLoading(false);
+    return true;
   }
 
   /**
@@ -2459,6 +2554,11 @@ export class StripeCore extends EventTarget {
         // `charge.refunded` / `charge.dispute.created`, not from this
         // fold method which is `payment_intent.*` only).
         if (this._status === "succeeded") return;
+        // While a confirm runs, this event is either about the attempt before
+        // it, or the browser reports the same failure in a moment. Folding it
+        // put the old decline back on display, or announced the new one twice.
+        if (active.confirming) return;
+        this._facts++;
         this._setFailed(obj.last_payment_error ?? obj.last_setup_error);
         break;
       }
@@ -2477,6 +2577,8 @@ export class StripeCore extends EventTarget {
         // re-show "complete the 3DS challenge" for a payment the
         // customer already authorized.
         if (this._status === "succeeded") return;
+        this._facts++;
+        this._setError(null);
         this._setStatus("requires_action");
         // Mirror reportConfirmation's requires_action branch: the
         // user is now owning the flow (3DS challenge, redirect, etc),
@@ -2493,6 +2595,8 @@ export class StripeCore extends EventTarget {
         // `loading: true`, hanging the spinner indefinitely on a
         // payment that already cleared.
         if (this._status === "succeeded") return;
+        this._facts++;
+        this._setError(null);
         this._setStatus("processing");
         this._setLoading(true);
         break;
@@ -2510,6 +2614,7 @@ export class StripeCore extends EventTarget {
         // authorization the payer already saw as complete); that is the
         // merchant's business, reported through the app's own handler.
         if (this._status === "succeeded") return;
+        this._facts++;
         this._setFailed(obj.last_payment_error ?? obj.last_setup_error);
         break;
       }

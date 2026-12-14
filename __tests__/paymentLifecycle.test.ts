@@ -60,6 +60,8 @@ class StripeAccount {
     if (status === "succeeded") this.charges.push(id);
   }
   confirms = 0;
+  /** The browser never gets the answer of the next confirm, whatever Stripe did with it. */
+  loseAnswer: "error" | "throw" | null = null;
   readonly elementHandlers: Record<string, (ev: Record<string, unknown>) => void> = {};
 
   stripeJs() {
@@ -74,7 +76,11 @@ class StripeAccount {
         this.confirms++;
         const i = this.intents.get(String(opts.clientSecret).replace("_secret", ""))!;
         if (i.status !== "requires_payment_method") return { error: { ...unexpectedState(i), message: "unexpected state" } };
+        const lose = this.loseAnswer;
+        this.loseAnswer = null;
         await this.onConfirm(i.id);
+        if (lose === "throw") throw new TypeError("Failed to fetch");
+        if (lose === "error") return { error: { type: "api_connection_error", message: "An error occurred with our connection to Stripe." } };
         if (i.status === "requires_payment_method") return { error: { type: "card_error", code: "card_declined", message: "Your card was declined." } };
         if (i.status === "canceled") return { error: { ...unexpectedState(i), message: "unexpected state" } };
         return { paymentIntent: { id: i.id, status: i.status, payment_method: "pm_1" } };
@@ -161,6 +167,28 @@ describe("StripeCore", () => {
       expect(core.error).toBeNull();
     });
 
+    it("a resume of the active intent whose retrieve fails keeps a success folded meanwhile", async () => {
+      await request();
+      const answers: ((e: Error) => void)[] = [];
+      stripe.retrieve = () => new Promise((_, reject) => { answers.push(reject); });
+      const resume = core.resumeIntent("pi_1", "payment", "pi_1_secret");
+      await wait();
+      stripe.charge("pi_1");
+      await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+      answers[0](new Error("ECONNREFUSED"));
+      await resume;
+      expect([core.status, core.loading, core.error]).toEqual(["succeeded", false, null]);
+    });
+
+    it("a resume of the intent it belongs to does not ask Stripe again", async () => {
+      await request();
+      await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+      stripe.retrieve = vi.fn(async () => { throw new Error("ECONNREFUSED"); });
+      await core.resumeIntent("pi_1", "payment", "pi_1_secret");
+      expect([core.status, core.error]).toEqual(["succeeded", null]);
+      expect(stripe.retrieve).not.toHaveBeenCalled();
+    });
+
     it("the next intent on the same Core starts over", async () => {
       await request();
       await core.reportConfirmation({ intentId: "pi_1", outcome: "succeeded" });
@@ -177,6 +205,130 @@ describe("StripeCore", () => {
     await core.reportConfirmation({ intentId: "pi_1", outcome: "confirming" });
     expect([core.status, core.loading, core.error]).toEqual(["processing", true, null]);
     expect(stripe.retrieve).not.toHaveBeenCalled();
+  });
+
+  describe("unknown: the browser lost the answer of confirm, so the Core asks Stripe", () => {
+    const lost = { intentId: "pi_1", outcome: "unknown", error: { type: "api_connection_error", message: "no connection" } } as const;
+
+    it.each([
+      ["succeeded", ["succeeded", false, null]],
+      ["requires_capture", ["succeeded", false, null]],
+      ["processing", ["processing", true, null]],
+      ["requires_action", ["requires_action", false, null]],
+      ["requires_payment_method", ["failed", false, lost.error]],
+      ["canceled", ["failed", false, lost.error]],
+    ] as const)("Stripe holds %s", async (status, shown) => {
+      await request();
+      stripe.intents.get("pi_1")!.status = status;
+      await core.reportConfirmation(lost);
+      expect([core.status, core.loading, core.error]).toEqual(shown);
+    });
+
+    it("Stripe does not answer either: failed, and a webhook can still report the success", async () => {
+      await request();
+      stripe.retrieve = async () => { throw new Error("ECONNREFUSED"); };
+      await core.reportConfirmation(lost);
+      expect([core.status, core.error]).toEqual(["failed", lost.error]);
+      expect(serverErrors.map((d) => d.operation)).toEqual(["retrieveIntent"]);
+      await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+      expect([core.status, core.error]).toEqual(["succeeded", null]);
+    });
+
+    it("a webhook that arrives while Stripe is being asked wins", async () => {
+      await request();
+      const poll = deferred<StripeIntentView>();
+      stripe.retrieve = () => poll.promise;
+      const report = core.reportConfirmation(lost);
+      await wait();
+      await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+      poll.resolve({ id: "pi_1", status: "requires_payment_method", mode: "payment" });
+      await report;
+      expect([core.status, core.error]).toEqual(["succeeded", null]);
+    });
+  });
+
+  describe("what came in while Stripe was being asked is newer than the answer", () => {
+    const lost = { intentId: "pi_1", outcome: "unknown", error: { type: "api_connection_error", message: "no connection" } } as const;
+
+    it("a processing webhook stands against an older view", async () => {
+      await request();
+      const poll = deferred<StripeIntentView>();
+      stripe.retrieve = () => poll.promise;
+      const report = core.reportConfirmation(lost);
+      await wait();
+      await core.handleWebhook(webhook("payment_intent.processing", "evt_1", { status: "processing" }), "sig");
+      poll.resolve({ id: "pi_1", status: "requires_payment_method", mode: "payment" });
+      await report;
+      expect([core.status, core.error]).toEqual(["processing", null]);
+    });
+
+    it("so does the report of the next attempt", async () => {
+      await request();
+      const answers: { fail: (e: Error) => void }[] = [];
+      stripe.retrieve = () => new Promise((_, fail) => { answers.push({ fail }); });
+      const first = core.reportConfirmation(lost);
+      const second = core.reportConfirmation({ intentId: "pi_1", outcome: "processing" });
+      answers[0].fail(new Error("timeout"));
+      await first;
+      expect([core.status, core.error]).toEqual(["processing", null]);
+      answers[1].fail(new Error("timeout"));
+      await second;
+      expect([core.status, core.loading, core.error]).toEqual(["processing", true, null]);
+    });
+  });
+
+  describe("a decline is shown once, in the words the browser used", () => {
+    const english = { type: "card_error", code: "card_declined", message: "Your card was declined." };
+    const local = { ...english, message: "カードが拒否されました。" };
+    const failed = (id: string): Promise<void> => core.handleWebhook(webhook("payment_intent.payment_failed", id, { last_payment_error: english }), "sig");
+
+    it("payment_failed while the browser confirms is left to the browser's report", async () => {
+      await request();
+      await core.reportConfirmation({ intentId: "pi_1", outcome: "confirming" });
+      await failed("evt_1");
+      expect([core.status, core.error]).toEqual(["processing", null]);
+      await core.reportConfirmation({ intentId: "pi_1", outcome: "failed", error: local });
+      await failed("evt_2");
+      expect([core.status, core.error]).toEqual(["failed", local]);
+    });
+
+    it("a payment on its way clears the decline of the attempt before it", async () => {
+      await request();
+      await failed("evt_1");
+      expect(core.error).toEqual(english);
+      await core.handleWebhook(webhook("payment_intent.processing", "evt_2", { status: "processing" }), "sig");
+      expect([core.status, core.error]).toEqual(["processing", null]);
+    });
+  });
+
+  describe("cancelIntent", () => {
+    it("says whether there was anything to cancel", async () => {
+      await request();
+      expect(await core.cancelIntent("pi_1")).toBe(true);
+      expect(await core.cancelIntent("pi_1")).toBe(false);
+      expect(stripe.cancels).toEqual(["pi_1"]);
+    });
+
+    it("an intent that Stripe already holds as canceled counts as cancelled", async () => {
+      await request();
+      stripe.intents.get("pi_1")!.status = "canceled";
+      await core.cancelIntent("pi_1");
+      expect([core.status, core.error, core.intentId]).toEqual(["idle", null, null]);
+    });
+
+    it("ending while a newer requestIntent is being created does not supersede it", async () => {
+      await request();
+      const gate = deferred();
+      const create = stripe.provider.createPaymentIntent;
+      stripe.provider.createPaymentIntent = async (opts) => { const r = await create(opts); await gate.promise; return r; };
+      const cancel = core.cancelIntent("pi_1");
+      const next = request();
+      await cancel;
+      gate.resolve();
+      expect((await next).intentId).toBe("pi_2");
+      expect([core.status, core.intentId]).toEqual(["collecting", "pi_2"]);
+      expect(stripe.cancels).toEqual(["pi_1"]);
+    });
   });
 
   it("a manual-capture authorization succeeds by webhook even if its report and poll were lost", async () => {
@@ -323,6 +475,29 @@ describe("StripeCore", () => {
     expect([resumed.status, resumed.loading]).toEqual(["succeeded", false]);
   });
 
+  it("a webhook that arrives while a resume reads the intent again is not lost", async () => {
+    await request();
+    stripe.intents.get("pi_1")!.status = "processing";
+    const resumed = makeCore();
+    const gates = [deferred(), deferred()];
+    let reads = 0;
+    stripe.retrieve = async (mode, id) => {
+      const { status } = stripe.intents.get(id)!; // as of the question, not the answer
+      await gates[reads++]?.promise;
+      return { id, mode, status, clientSecret: `${id}_secret` };
+    };
+    const resume = resumed.resumeIntent("pi_1", "payment", "pi_1_secret");
+    await wait();
+    await resumed.handleWebhook(webhook("payment_intent.processing", "evt_0", { status: "processing" }), "sig");
+    gates[0].resolve();
+    await until(() => reads === 2);
+    stripe.charge("pi_1");
+    await resumed.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+    gates[1].resolve();
+    await resume;
+    expect([resumed.status, resumed.loading]).toEqual(["succeeded", false]);
+  });
+
   it.each([{ allowed: false }, "false", 1, {}])("an authorizer that answers %j does not grant: only true does", async (answer) => {
     await request();
     const resumed = makeCore();
@@ -445,6 +620,38 @@ describe("<stripe-checkout> over a WebSocket", () => {
     await formReady();
     events.length = 0;
   }
+  /** The recovery SPEC §9.3 recommends. */
+  function remount(): void {
+    events.length = 0;
+    el.remove();
+    document.body.append(el);
+  }
+  /**
+   * The connection drops while the card is being confirmed. If nothing was
+   * charged, the answer of confirm is lost as well: a decline would settle it.
+   */
+  async function dropDuringConfirm(charged: boolean): Promise<void> {
+    await mount();
+    const bank = deferred();
+    stripe.onConfirm = async (id) => { await bank.promise; if (charged) stripe.charge(id); };
+    if (!charged) stripe.loseAnswer = "error";
+    const submit = el.submit();
+    await wait();
+    ServerSocket.all.at(-1)!.close();
+    expect(el.error?.code).toBe("transport_unavailable");
+    bank.resolve();
+    await submit;
+    stripe.onConfirm = (id) => stripe.charge(id);
+  }
+  /** A page load that comes back from the 3DS redirect. */
+  function returnFromRedirect(status: Status, attrs: Record<string, string> = {}): void {
+    stripe.intents.set("pi_1", { id: "pi_1", status, amount: 1980, currency: "jpy" });
+    history.replaceState(null, "", "?payment_intent=pi_1&payment_intent_client_secret=pi_1_secret");
+    el = create(attrs);
+    if (attrs["publishable-key"] === "") el.removeAttribute("publishable-key");
+    document.body.append(el);
+  }
+  const down = async (): Promise<never> => { throw new Error("ECONNREFUSED"); };
 
   beforeEach(() => {
     document.body.innerHTML = "";
@@ -477,25 +684,9 @@ describe("<stripe-checkout> over a WebSocket", () => {
   });
 
   describe("the connection drops while the card is being confirmed", () => {
-    async function dropDuringConfirm(charged: boolean): Promise<void> {
-      await mount();
-      const bank = deferred();
-      stripe.onConfirm = async (id) => { await bank.promise; if (charged) stripe.charge(id); };
-      const submit = el.submit();
-      await wait();
-      ServerSocket.all[0].close();
-      expect(el.error?.code).toBe("transport_unavailable");
-      bank.resolve();
-      await submit;
-      stripe.onConfirm = (id) => stripe.charge(id);
-      events.length = 0;
-      // The recovery SPEC §9.3 recommends.
-      el.remove();
-      document.body.append(el);
-    }
-
     it("charged: the re-mounted element shows the success and creates no second intent", async () => {
       await dropDuringConfirm(true);
+      remount();
       await until(() => el.status === "succeeded");
       await el.submit();
       expect(hasForm()).toBe(false);
@@ -505,6 +696,7 @@ describe("<stripe-checkout> over a WebSocket", () => {
 
     it("not charged: the old intent is cancelled, then a new form appears, and no failure is announced", async () => {
       await dropDuringConfirm(false);
+      remount();
       await formReady();
       expect(stripe.intents.get("pi_1")!.status).toBe("canceled");
       expect(el.intentId).toBe("pi_2");
@@ -518,19 +710,175 @@ describe("<stripe-checkout> over a WebSocket", () => {
       const cancel = stripe.provider.cancelPaymentIntent;
       stripe.provider.cancelPaymentIntent = async (id) => { stripe.charge(id); await cancel(id); };
       await dropDuringConfirm(false);
+      remount();
       await until(() => el.status === "succeeded");
       expect(stripe.intents.size).toBe(1);
       expect(stripe.charges).toEqual(["pi_1"]);
     });
 
     it("the Core cannot tell: no form, no new intent, and prepare() asks again", async () => {
-      stripe.retrieve = async () => { throw new Error("ECONNREFUSED"); };
       await dropDuringConfirm(true);
-      await until(() => el.error !== null);
+      stripe.retrieve = down;
+      remount();
+      await until(() => el.error?.code === undefined && el.error !== null);
       expect([el.status, hasForm(), stripe.intents.size]).toEqual(["idle", false, 1]);
       stripe.retrieve = null;
       await el.prepare();
       expect([el.status, el.error, stripe.intents.size]).toEqual(["succeeded", null, 1]);
+    });
+
+    it("the Core cannot tell, then reset() and prepare(): the success is shown all the same", async () => {
+      await dropDuringConfirm(true);
+      stripe.retrieve = down;
+      remount();
+      await until(() => el.error?.code === undefined && el.error !== null);
+      stripe.retrieve = null;
+      el.reset();
+      await el.prepare();
+      expect([el.status, hasForm(), stripe.intents.size]).toEqual(["succeeded", false, 1]);
+    });
+
+    it("found on its way at the second try: the error of the first is gone, also for a submit()", async () => {
+      await dropDuringConfirm(true);
+      stripe.intents.get("pi_1")!.status = "processing";
+      stripe.retrieve = never;
+      vi.useFakeTimers();
+      remount();
+      await vi.advanceTimersByTimeAsync(61_000);
+      vi.useRealTimers();
+      expect(el.error).not.toBeNull();
+      stripe.retrieve = null;
+      await el.submit();
+      expect([el.status, el.error]).toEqual(["processing", null]);
+    });
+
+    it("a secret key is refused also when the form replaces an old payment", async () => {
+      await dropDuringConfirm(false);
+      const load = vi.fn(async () => stripe.stripeJs() as never);
+      WcsStripe.setLoader(load);
+      el.setAttribute("publishable-key", "sk_live_1");
+      remount();
+      await until(() => el.error?.message.includes("must be a Stripe publishable key") ?? false);
+      expect(load).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["refuses", () => false],
+      ["is down", () => { throw new Error("db"); }],
+    ] as const)("the resume authorizer %s: the payment is not forgotten", async (_label, authorize) => {
+      await dropDuringConfirm(true);
+      const makeCore = ServerSocket.makeCore;
+      let on = true;
+      ServerSocket.makeCore = () => {
+        const c = makeCore();
+        c.registerResumeAuthorizer(() => on ? authorize() : true);
+        return c;
+      };
+      remount();
+      await until(() => el.error !== null && el.error.code !== "transport_unavailable");
+      on = false;
+      await el.prepare();
+      expect([el.status, stripe.intents.size]).toEqual(["succeeded", 1]);
+    });
+
+    it("the account has no such intent: the next prepare() shows a new form", async () => {
+      await dropDuringConfirm(true);
+      stripe.retrieve = async () => { throw Object.assign(new Error("No such payment_intent"), { type: "StripeInvalidRequestError", code: "resource_missing" }); };
+      remount();
+      await until(() => el.error?.code === "resource_missing");
+      stripe.retrieve = null;
+      await el.prepare();
+      expect([el.status, el.intentId]).toEqual(["collecting", "pi_2"]);
+    });
+
+    it("the cancel of the old intent fails for now: no new intent until it has succeeded", async () => {
+      await dropDuringConfirm(false);
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = down;
+      remount();
+      await until(() => el.error?.code === undefined && el.error !== null);
+      await el.prepare();
+      expect([hasForm(), stripe.intents.size]).toEqual([false, 1]);
+      stripe.provider.cancelPaymentIntent = cancel;
+      await el.prepare();
+      expect([el.status, el.intentId]).toEqual(["collecting", "pi_2"]);
+      expect(stripe.intents.get("pi_1")!.status).toBe("canceled");
+    });
+
+    it("the cancel succeeded but its answer was lost: the next re-mount shows a new form", async () => {
+      await dropDuringConfirm(false);
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = async (id) => { await cancel(id); ServerSocket.all[1].close(); };
+      remount();
+      await until(() => stripe.intents.get("pi_1")!.status === "canceled" && el.error !== null);
+      expect(hasForm()).toBe(false);
+      stripe.provider.cancelPaymentIntent = cancel;
+      remount();
+      await formReady();
+      expect([el.intentId, errors()]).toEqual(["pi_2", []]);
+    });
+
+    it("the connection drops again during that cancel: one error, transport_unavailable", async () => {
+      await dropDuringConfirm(false);
+      let asked = false;
+      stripe.provider.cancelPaymentIntent = () => { asked = true; return never(); };
+      remount();
+      await until(() => asked);
+      ServerSocket.all[1].close();
+      await wait(20);
+      expect(errors()).toEqual([expect.objectContaining({ code: "transport_unavailable" })]);
+    });
+
+    describe("a newer attempt while the old payment is still being looked up", () => {
+      const slow = deferred<StripeIntentView>;
+      let lookup: ReturnType<typeof slow>;
+      beforeEach(async () => {
+        await dropDuringConfirm(false);
+        lookup = slow();
+        stripe.retrieve = () => lookup.promise;
+        remount();
+        await wait(20);
+      });
+      const answer = (): void => lookup.resolve({ id: "pi_1", status: "requires_payment_method", mode: "payment", clientSecret: "pi_1_secret" });
+
+      it("reports its own failures", async () => {
+        el.reset();
+        const prepare = el.prepare();
+        stripe.retrieve = null;
+        answer();
+        await prepare;
+        events.length = 0;
+        stripe.onConfirm = () => {};
+        await el.submit();
+        await wait();
+        expect(statuses()).toEqual(["processing", "failed"]);
+        expect(errors()).toEqual([expect.objectContaining({ code: "card_declined" })]);
+      });
+
+      it("is not confirmed by a submit() that waited for the old one", async () => {
+        const old = el.submit().catch((e: unknown) => e as Error);
+        await wait();
+        el.reset();
+        const prepare = el.prepare();
+        stripe.retrieve = null;
+        answer();
+        await prepare;
+        await formReady();
+        expect((await old as Error).message).toContain("superseded");
+        await wait(20);
+        expect([stripe.confirms, stripe.charges]).toEqual([1, []]);
+      });
+    });
+
+    it("without re-mounting: prepare() says that there is no Core", async () => {
+      await mount();
+      stripe.onConfirm = never;
+      void el.submit();
+      await wait();
+      ServerSocket.all[0].close();
+      el.reset();
+      await expect(el.prepare()).rejects.toThrow("no core attached.");
+      expect(el.error?.message).toContain("no core attached.");
     });
 
     it("a payment still on its way is resumed as well", async () => {
@@ -539,11 +887,407 @@ describe("<stripe-checkout> over a WebSocket", () => {
       await el.submit();
       expect(el.status).toBe("processing");
       ServerSocket.all[0].close();
-      el.remove();
-      document.body.append(el);
+      remount();
       await until(() => el.status === "processing");
       expect([hasForm(), stripe.intents.size]).toEqual([false, 1]);
     });
+  });
+
+  describe("the browser loses the answer of confirm", () => {
+    it.each(["error", "throw"] as const)("charged (%s): submit() ends with the success", async (how) => {
+      await mount();
+      stripe.loseAnswer = how;
+      await el.submit();
+      expect([el.status, el.error, errors(), stripe.charges]).toEqual(["succeeded", null, [], ["pi_1"]]);
+    });
+
+    it("on its way: shown as processing, without an error", async () => {
+      await mount();
+      stripe.loseAnswer = "throw";
+      stripe.onConfirm = (id) => stripe.charge(id, "processing");
+      await el.submit();
+      expect([el.status, errors()]).toEqual(["processing", []]);
+    });
+
+    it.each(["error", "throw"] as const)("not charged (%s): a failure, and the same form tries again", async (how) => {
+      await mount();
+      stripe.loseAnswer = how;
+      stripe.onConfirm = () => {};
+      const submit = el.submit();
+      if (how === "throw") await expect(submit).rejects.toThrow("Failed to fetch");
+      else await submit;
+      expect([el.status, hasForm(), errors().length]).toEqual(["failed", true, 1]);
+      stripe.onConfirm = (id) => stripe.charge(id);
+      await el.submit();
+      expect([el.status, el.error, stripe.charges]).toEqual(["succeeded", null, ["pi_1"]]);
+    });
+
+    describe.each(["error", "throw"] as const)("and the Core cannot tell either (%s)", (how) => {
+      beforeEach(async () => {
+        await mount();
+        stripe.loseAnswer = how;
+        stripe.retrieve = down;
+        await el.submit().catch(() => {});
+        expect([el.status, hasForm(), errors().length]).toEqual(["failed", true, 1]);
+        stripe.retrieve = null;
+      });
+      it.each([
+        ["the app re-mounts the element", async () => { remount(); await until(() => el.status === "succeeded"); }],
+        ["reset(), then prepare()", async () => { el.reset(); await el.prepare(); }],
+        ["reset() twice, then prepare()", async () => { el.reset(); el.reset(); await el.prepare(); }],
+        ["the publishable key changes", async () => { el.setAttribute("publishable-key", "pk_test_2"); await until(() => el.status === "succeeded"); }],
+        ["the customer tries again", () => el.submit()],
+      ])("%s: the success is shown and nothing is charged twice", async (_label, act) => {
+        await act();
+        expect([el.status, stripe.intents.size, stripe.charges]).toEqual(["succeeded", 1, ["pi_1"]]);
+      });
+
+      it("an incomplete form after that does not settle the first attempt", async () => {
+        stripe.retrieve = down;
+        const incomplete = { error: { type: "validation_error", code: "incomplete_number", message: "Your card number is incomplete." } };
+        const shell = el as unknown as { _stripeJs: { confirmPayment: () => Promise<unknown> } };
+        shell._stripeJs.confirmPayment = async () => incomplete;
+        await el.submit();
+        expect(el.error?.code).toBe("incomplete_number");
+        stripe.retrieve = null;
+        el.reset();
+        await el.prepare();
+        expect([el.status, stripe.intents.size]).toEqual(["succeeded", 1]);
+      });
+    });
+
+    describe("and the Core cannot be told", () => {
+      const refuse = async (): Promise<void> => {
+        const core = ServerSocket.all[0].core!;
+        const report = core.reportConfirmation.bind(core);
+        core.reportConfirmation = async (r) => { if (r.outcome === "unknown") throw new Error("limit"); await report(r); };
+        await el.submit();
+      };
+      const timeOut = async (): Promise<void> => {
+        stripe.retrieve = never;
+        vi.useFakeTimers();
+        const submit = el.submit();
+        await vi.advanceTimersByTimeAsync(61_000);
+        await submit;
+        vi.useRealTimers();
+        stripe.retrieve = null;
+      };
+      it.each([
+        ["refuses, then reset() and prepare()", refuse, async () => { el.reset(); await el.prepare(); }],
+        ["does not answer, then reset() and prepare()", timeOut, async () => { el.reset(); await el.prepare(); }],
+        ["does not answer, then a new publishable key", timeOut, async () => { el.setAttribute("publishable-key", "pk_test_2"); await until(() => el.status === "succeeded"); }],
+      ])("it %s: the element shows the error itself, and the payment is not forgotten", async (_label, submit, next) => {
+        await mount();
+        stripe.loseAnswer = "error";
+        await submit();
+        expect(errors()).toEqual([expect.objectContaining({ type: "api_connection_error" })]);
+        await next();
+        expect([el.status, hasForm(), stripe.intents.size, stripe.charges]).toEqual(["succeeded", false, 1, ["pi_1"]]);
+      });
+    });
+
+    it("after a reset(): the next prepare() still asks", async () => {
+      await mount();
+      const bank = deferred();
+      stripe.loseAnswer = "error";
+      stripe.onConfirm = async (id) => { stripe.charge(id); await bank.promise; };
+      const submit = el.submit();
+      await wait();
+      el.reset();
+      bank.resolve();
+      await submit;
+      await el.prepare();
+      expect([el.status, stripe.intents.size]).toEqual(["succeeded", 1]);
+    });
+  });
+
+  describe("the app re-mounts while confirm still runs", () => {
+    /** Ends the confirm with `status`; `requires_payment_method` is a decline. */
+    async function remountDuringConfirm(): Promise<(status: Status) => Promise<void>> {
+      await mount();
+      const bank = deferred<Status>();
+      stripe.onConfirm = async (id) => { const s = await bank.promise; if (s !== "requires_payment_method") stripe.charge(id, s); };
+      const submit = el.submit();
+      await wait();
+      ServerSocket.all[0].close();
+      remount();
+      await until(() => el.status === "processing" && !el.error);
+      await wait(20);
+      return async (status) => { bank.resolve(status); await submit; await wait(20); };
+    }
+
+    it("shows processing, neither a failure nor a new form, and cancels nothing", async () => {
+      await remountDuringConfirm();
+      await el.prepare();
+      expect([el.status, hasForm(), errors(), stripe.cancels]).toEqual(["processing", false, [], []]);
+      expect(statuses()).not.toContain("failed");
+    });
+
+    it.each([
+      ["succeeded", "succeeded"],
+      ["requires_capture", "succeeded"],
+      ["requires_action", "requires_action"],
+      ["processing", "processing"],
+    ] as const)("then it ends in %s: that is shown", async (status, shown) => {
+      const finish = await remountDuringConfirm();
+      await finish(status);
+      expect([el.status, el.error, hasForm(), stripe.intents.size]).toEqual([shown, null, false, 1]);
+      expect(stripe.intents.get("pi_1")!.status).toBe(status);
+    });
+
+    it("then the card is declined: announced once, and prepare() shows a new form", async () => {
+      const finish = await remountDuringConfirm();
+      await finish("requires_payment_method");
+      expect([el.status, errors().length]).toEqual(["failed", 1]);
+      await el.prepare();
+      expect([el.status, el.error, el.intentId, stripe.cancels]).toEqual(["collecting", null, "pi_2", ["pi_1"]]);
+    });
+
+    it("confirm ends while the Core reads the intent: the view from before is not acted upon", async () => {
+      await mount();
+      const bank = deferred();
+      stripe.onConfirm = async (id) => { await bank.promise; stripe.charge(id, "requires_capture"); };
+      const submit = el.submit();
+      await wait();
+      ServerSocket.all[0].close();
+      const read = deferred();
+      const retrieve = stripe.provider.retrieveIntent;
+      let first = true;
+      stripe.provider.retrieveIntent = async (mode, id) => { const view = await retrieve(mode, id); if (first) { first = false; await read.promise; } return view; };
+      remount();
+      await until(() => !first);
+      bank.resolve();
+      await submit;
+      read.resolve();
+      await until(() => el.status === "succeeded");
+      expect([stripe.cancels, stripe.intents.size]).toEqual([[], 1]);
+    });
+
+    it("a 3DS challenge completed after the re-mount is shown as paid", async () => {
+      await mount();
+      const challenge = deferred();
+      stripe.onConfirm = async (id) => { stripe.charge(id, "requires_action"); await challenge.promise; stripe.charge(id); };
+      const submit = el.submit();
+      await wait();
+      ServerSocket.all[0].close();
+      remount();
+      await until(() => el.status === "requires_action");
+      challenge.resolve();
+      await submit;
+      await until(() => el.status === "succeeded");
+      expect(stripe.charges).toEqual(["pi_1"]);
+    });
+  });
+
+  describe("a declined card settles the attempt", () => {
+    beforeEach(async () => {
+      await mount();
+      stripe.onConfirm = () => {};
+      await el.submit();
+      expect(el.status).toBe("failed");
+    });
+
+    it("removing the element cancels the intent like one nobody confirmed", async () => {
+      el.remove();
+      await until(() => ServerSocket.all[0].readyState === 3);
+      expect(stripe.cancels).toEqual(["pi_1"]);
+    });
+
+    it("a re-mount after a drop goes straight to a new form", async () => {
+      ServerSocket.all[0].close();
+      stripe.retrieve = vi.fn(never);
+      remount();
+      await formReady();
+      expect(stripe.retrieve).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("re-mounting from inside the transport_unavailable listener", () => {
+    it.each([["idle", false], ["confirming", true]] as const)("while %s", async (_label, confirming) => {
+      await mount();
+      const bank = deferred();
+      stripe.onConfirm = async (id) => { await bank.promise; stripe.charge(id); };
+      el.addEventListener("stripe-checkout:error", (e) => {
+        if ((e as CustomEvent<{ code?: string } | null>).detail?.code === "transport_unavailable") remount();
+      });
+      const submit = confirming ? el.submit() : null;
+      await wait();
+      if (confirming) stripe.charge("pi_1");
+      ServerSocket.all[0].close();
+      expect(statuses()).toEqual([]); // nothing of the old connection on top of the new one
+      bank.resolve();
+      await submit;
+      if (confirming) await until(() => el.status === "succeeded");
+      else await formReady();
+      expect(ServerSocket.all.map((s) => s.readyState)).toEqual([3, 1]);
+      expect(hasForm()).toBe(!confirming);
+    });
+  });
+
+  describe("a paid customer never sees a new form", () => {
+    const paid = (): void => expect([el.status, hasForm(), stripe.intents.size]).toEqual(["succeeded", false, 1]);
+
+    it("the connection drops after the success and the app re-mounts", async () => {
+      await mount();
+      await el.submit();
+      build = () => { throw new Error("cart already paid"); };
+      ServerSocket.all[0].close();
+      remount();
+      await until(() => el.status === "succeeded");
+      paid();
+      expect(errors()).toEqual([]);
+    });
+
+    it.each(["succeeded", "requires_capture"] as const)("the publishable key arrives after the 3DS return (%s)", async (status) => {
+      returnFromRedirect(status, { "publishable-key": "" });
+      await until(() => el.status === "succeeded");
+      el.setAttribute("publishable-key", "pk_test_1");
+      await wait(20);
+      paid();
+      el.remove();
+      await until(() => ServerSocket.all[0].readyState === 3);
+      expect(stripe.cancels).toEqual([]);
+    });
+
+    it("prepare() after a recovered success, then removal: an authorized manual capture stays", async () => {
+      await mount();
+      const bank = deferred();
+      stripe.onConfirm = async (id) => { await bank.promise; stripe.charge(id, "requires_capture"); };
+      const submit = el.submit();
+      await wait();
+      ServerSocket.all[0].close();
+      bank.resolve();
+      await submit;
+      remount();
+      await until(() => el.status === "succeeded");
+      await el.prepare();
+      paid();
+      el.remove();
+      await until(() => ServerSocket.all[1].readyState === 3);
+      expect(stripe.cancels).toEqual([]);
+    });
+
+    it("the webhook's success crosses a reset() on the wire, then prepare()", async () => {
+      await mount();
+      const bank = deferred();
+      stripe.onConfirm = async (id) => { stripe.charge(id); await bank.promise; };
+      const submit = el.submit();
+      await wait();
+      void ServerSocket.all[0].core!.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+      el.reset();
+      await wait();
+      bank.resolve();
+      await submit;
+      await el.prepare();
+      paid();
+    });
+
+    it("a late payment_failed of the first attempt while the second is processing, then a re-mount", async () => {
+      await mount();
+      stripe.onConfirm = () => {};
+      await el.submit();
+      stripe.onConfirm = (id) => stripe.charge(id, "processing");
+      await el.submit();
+      await ServerSocket.all[0].core!.handleWebhook(webhook("payment_intent.payment_failed", "evt_1", { last_payment_error: { type: "card_error", code: "card_declined", message: "declined" } }), "sig");
+      await wait();
+      remount();
+      await until(() => el.status === "processing");
+      expect([hasForm(), stripe.intents.size]).toEqual([false, 1]);
+    });
+
+    it("reset() then submit() at once is another payment", async () => {
+      await mount();
+      await el.submit();
+      el.reset();
+      await el.submit();
+      expect([el.status, el.intentId]).toEqual(["succeeded", "pi_2"]);
+    });
+  });
+
+  describe("the 3DS return", () => {
+    it.each([
+      ["prepare()", async () => { await el.prepare(); }],
+      ["reset(), then prepare()", async () => { el.reset(); await el.prepare(); }],
+    ])("Stripe did not answer: %s asks again", async (_label, act) => {
+      stripe.retrieve = down;
+      returnFromRedirect("succeeded");
+      await until(() => el.error !== null);
+      stripe.retrieve = null;
+      await act();
+      expect([el.status, el.error, stripe.intents.size, location.search]).toEqual(["succeeded", null, 1, ""]);
+    });
+
+    it.each([["succeeded", "succeeded"], ["requires_payment_method", "failed"]] as const)("%s: a listener that starts over at once gets a form, not the same payment again", async (status, shown) => {
+      let seen = 0;
+      stripe.intents.set("pi_1", { id: "pi_1", status, amount: 1980, currency: "jpy" });
+      history.replaceState(null, "", "?payment_intent=pi_1&payment_intent_client_secret=pi_1_secret");
+      el = create();
+      el.addEventListener("stripe-checkout:status-changed", (e) => {
+        if ((e as CustomEvent).detail === shown && ++seen < 20) { el.reset(); void el.prepare(); }
+      });
+      document.body.append(el);
+      await formReady();
+      await wait(20);
+      expect([seen, el.status, el.intentId, location.search]).toEqual([1, "collecting", "pi_2", ""]);
+    });
+
+    it("the resume authorizer is down for a moment: prepare() asks again", async () => {
+      const makeCore = ServerSocket.makeCore;
+      let on = true;
+      ServerSocket.makeCore = () => {
+        const c = makeCore();
+        c.registerResumeAuthorizer(() => { if (on) throw new Error("db"); return true; });
+        return c;
+      };
+      returnFromRedirect("succeeded");
+      await until(() => el.error !== null);
+      expect(location.search).not.toBe("");
+      on = false;
+      await el.prepare();
+      expect([el.status, hasForm(), stripe.intents.size, location.search]).toEqual(["succeeded", false, 1, ""]);
+    });
+
+    it("the publishable key changes while it is being resumed", async () => {
+      const gate = deferred();
+      const retrieve = stripe.provider.retrieveIntent;
+      stripe.provider.retrieveIntent = async (mode, id) => { await gate.promise; return retrieve(mode, id); };
+      returnFromRedirect("succeeded");
+      await wait(20);
+      el.setAttribute("publishable-key", "pk_test_2");
+      gate.resolve();
+      await until(() => el.status === "succeeded");
+      expect([hasForm(), stripe.intents.size]).toEqual([false, 1]);
+    });
+
+    it("a voucher that expires unpaid: prepare() replaces it with a new form", async () => {
+      returnFromRedirect("requires_action");
+      await until(() => el.status === "requires_action");
+      await el.prepare();
+      expect(hasForm()).toBe(false);
+      stripe.intents.get("pi_1")!.status = "requires_payment_method";
+      await ServerSocket.all[0].core!.handleWebhook(webhook("payment_intent.payment_failed", "evt_1"), "sig");
+      await until(() => el.status === "failed");
+      await el.prepare();
+      expect([el.status, el.intentId, stripe.cancels]).toEqual(["collecting", "pi_2", ["pi_1"]]);
+    });
+  });
+
+  it.each([["the form is mounted", false], ["Stripe.js is still loading", true]] as const)("the publishable key changes while %s: the cancel of the old intent does not cut off the new one", async (_label, loading) => {
+    let first = true;
+    if (loading) WcsStripe.setLoader((async () => { if (first) { first = false; return never(); } return stripe.stripeJs(); }) as never);
+    const cancel = stripe.provider.cancelPaymentIntent;
+    stripe.provider.cancelPaymentIntent = async (id) => { await wait(10); await cancel(id); };
+    if (loading) {
+      el = create();
+      document.body.append(el);
+      await until(() => el.status === "collecting");
+    } else await mount();
+    const build0 = build;
+    build = async () => { await wait(30); return build0(); };
+    el.setAttribute("publishable-key", "pk_test_2");
+    await until(() => el.intentId === "pi_2" && hasForm());
+    expect([el.status, el.error]).toEqual(["collecting", null]);
+    expect([...stripe.intents.values()].map((i) => i.status)).toEqual(["canceled", "requires_payment_method"]);
   });
 
   it("submit() on an element that lost its Core does not touch the card", async () => {
@@ -690,6 +1434,178 @@ describe("<stripe-checkout> over a WebSocket", () => {
     });
   });
 
+  describe("submit() that waits for a prepare", () => {
+    it("reset() cuts it off: it says so", async () => {
+      const gate = deferred();
+      const build0 = build;
+      build = async () => { await gate.promise; return build0(); };
+      el = create();
+      document.body.append(el);
+      await wait(20);
+      const submit = el.submit();
+      await wait();
+      el.reset();
+      gate.resolve();
+      await expect(submit).rejects.toThrow("submit() superseded");
+      expect(el.error?.code).toBe("submit_superseded");
+    });
+
+    it("a new publishable key cuts it off: it goes on with the form for that key", async () => {
+      let first = true;
+      WcsStripe.setLoader((async () => { if (first) { first = false; return never(); } return stripe.stripeJs(); }) as never);
+      el = create();
+      document.body.append(el);
+      await until(() => el.status === "collecting");
+      const submit = el.submit();
+      await wait();
+      el.setAttribute("publishable-key", "pk_test_2");
+      await submit;
+      expect([el.status, stripe.charges]).toEqual(["succeeded", ["pi_2"]]);
+    });
+  });
+
+  describe("abort()", () => {
+    /** abort() waits for prepare #1, whose intent is not there yet; `next` starts #2 meanwhile. */
+    async function abortDuringPrepare(next: () => Promise<void>): Promise<() => Promise<void>> {
+      const gate = deferred();
+      let calls = 0;
+      const build0 = build;
+      build = async () => { if (++calls === 1) await gate.promise; return build0(); };
+      el = create();
+      document.body.append(el);
+      await until(() => calls === 1);
+      const abort = el.abort();
+      await next();
+      return async () => { gate.resolve(); await abort; await wait(20); };
+    }
+
+    it("does not take down the form of a reset() and prepare() that came after it", async () => {
+      const finish = await abortDuringPrepare(async () => { el.reset(); await el.prepare(); });
+      const id = el.intentId;
+      await finish();
+      expect([el.status, hasForm(), el.intentId, errors()]).toEqual(["collecting", true, id, []]);
+      expect(stripe.cancels).not.toContain(id);
+    });
+
+    it("does not cancel a payment made after a re-mount that came after it", async () => {
+      const finish = await abortDuringPrepare(async () => { remount(); await formReady(); });
+      stripe.onConfirm = (id) => stripe.charge(id, "requires_capture");
+      await el.submit();
+      await finish();
+      expect(el.status).toBe("succeeded");
+      expect(stripe.intents.get(el.intentId!)!.status).toBe("requires_capture");
+    });
+
+    it.each(["processing", "requires_action"] as const)("of a payment shown as %s that has gone through meanwhile: the success is shown", async (pending) => {
+      await mount();
+      stripe.onConfirm = (id) => stripe.charge(id, pending);
+      await el.submit();
+      stripe.charge("pi_1");
+      events.length = 0;
+      await el.abort();
+      expect([el.status, el.error, errors()]).toEqual(["succeeded", null, []]);
+    });
+
+    it("of a bank debit that cannot be cancelled: still processing, no error, and a later failure can be replaced", async () => {
+      await mount();
+      stripe.onConfirm = (id) => stripe.charge(id, "processing");
+      await el.submit();
+      events.length = 0;
+      await el.abort();
+      expect([el.status, el.error, errors()]).toEqual(["processing", null, []]);
+      stripe.intents.get("pi_1")!.status = "requires_payment_method";
+      await ServerSocket.all[0].core!.handleWebhook(webhook("payment_intent.payment_failed", "evt_1"), "sig");
+      await until(() => el.status === "failed");
+      await el.prepare();
+      expect([el.status, hasForm()]).toEqual(["collecting", true]);
+    });
+
+    it("announces no failure when Stripe's canceled event is faster than its answer", async () => {
+      await mount();
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = async (id) => {
+        await cancel(id);
+        await ServerSocket.all[0].core!.handleWebhook(webhook("payment_intent.canceled", "evt_1", { status: "canceled" }), "sig");
+        await wait();
+      };
+      await el.abort();
+      expect([el.status, statuses(), errors()]).toEqual(["idle", ["idle"], []]);
+    });
+
+    it.each([["", false], ["reset() and ", true]] as const)("%sabort(), then prepare() without waiting for it: a new form", async (_label, reset) => {
+      await mount();
+      stripe.onConfirm = never;
+      void el.submit();
+      await wait();
+      if (reset) el.reset();
+      void el.abort();
+      await el.prepare();
+      await wait(20);
+      expect([el.status, hasForm(), el.error, stripe.intents.get("pi_1")!.status]).toEqual(["collecting", true, null, "canceled"]);
+    });
+
+    it("the element is moved while it waits for the cancel: the success is shown, without an error", async () => {
+      await mount();
+      const answer = deferred();
+      stripe.onConfirm = async (id) => { stripe.charge(id); await answer.promise; };
+      void el.submit();
+      await wait();
+      const gate = deferred();
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = async (id) => { await gate.promise; await cancel(id); };
+      void el.abort();
+      await wait();
+      remount();
+      await wait(20);
+      gate.resolve();
+      await until(() => el.status === "succeeded");
+      expect([el.status, errors()]).toEqual(["succeeded", []]);
+    });
+  });
+
+  describe("Stripe refuses the cancel because confirm holds the intent", () => {
+    beforeEach(async () => { await mount(); });
+    async function locked(): Promise<(charged: boolean) => Promise<void>> {
+      const bank = deferred<boolean>();
+      let busy = true;
+      stripe.onConfirm = async (id) => { const charged = await bank.promise; busy = false; if (charged) stripe.charge(id); };
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = async (id) => {
+        if (busy) throw Object.assign(new Error("This object cannot be accessed right now"), { type: "StripeRateLimitError", code: "lock_timeout" });
+        await cancel(id);
+      };
+      const submit = el.submit();
+      await wait();
+      return async (charged) => { bank.resolve(charged); await submit; await wait(20); };
+    }
+    const acts = [
+      ["reset() and prepare()", async () => { el.reset(); await el.prepare(); }],
+      ["abort()", () => el.abort()],
+    ] as const;
+
+    it.each(acts)("%s: processing until the bank answers, then the success", async (_label, act) => {
+      const finish = await locked();
+      await act();
+      expect([el.status, hasForm(), el.error]).toEqual(["processing", false, null]);
+      await finish(true);
+      expect([el.status, el.error, stripe.intents.size]).toEqual(["succeeded", null, 1]);
+    });
+
+    it("declined after reset() and prepare(): the form the app asked for", async () => {
+      const finish = await locked();
+      await acts[0][1]();
+      await finish(false);
+      expect([el.status, hasForm(), stripe.intents.get("pi_1")!.status]).toEqual(["collecting", true, "canceled"]);
+    });
+
+    it("declined after abort(): cancelled and idle", async () => {
+      const finish = await locked();
+      await acts[1][1]();
+      await finish(false);
+      expect([el.status, hasForm(), stripe.intents.get("pi_1")!.status]).toEqual(["idle", false, "canceled"]);
+    });
+  });
+
   describe("reset() / abort() while the card is being confirmed", () => {
     async function confirmPending(): Promise<{ submit: Promise<void>; charge: () => Promise<void> }> {
       await mount();
@@ -736,6 +1652,80 @@ describe("<stripe-checkout> over a WebSocket", () => {
       expect(el.error).toBeNull();
       await el.prepare();
       expect([el.status, el.intentId]).toEqual(["collecting", "pi_2"]);
+    });
+
+    it("reset() and prepare() twice while the cancel is slow: one new form", async () => {
+      const { submit } = await confirmPending();
+      const gate = deferred();
+      const cancel = stripe.provider.cancelPaymentIntent;
+      let calls = 0;
+      stripe.provider.cancelPaymentIntent = async (id) => { calls++; await cancel(id); if (calls === 1) await gate.promise; };
+      el.reset();
+      const first = el.prepare().catch(() => {});
+      await until(() => calls === 1);
+      el.reset();
+      const second = el.prepare();
+      await wait();
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect([el.status, hasForm()]).toEqual(["collecting", true]);
+      expect([...stripe.intents.values()].filter((i) => i.status !== "canceled")).toHaveLength(1);
+      void submit;
+    });
+
+    it("reset(), then abort(): the payment is cancelled before it can charge", async () => {
+      const { submit, charge } = await confirmPending();
+      el.reset();
+      events.length = 0;
+      await el.abort();
+      expect([el.status, errors()]).toEqual(["idle", []]);
+      expect(statuses()).not.toContain("failed");
+      await charge();
+      await submit;
+      expect(stripe.charges).toEqual([]);
+      expect(stripe.intents.get("pi_1")!.status).toBe("canceled");
+    });
+
+    it("reset(), it charges, then abort(): the success is shown", async () => {
+      const { submit, charge } = await confirmPending();
+      el.reset();
+      await charge();
+      await submit;
+      await el.abort();
+      expect([el.status, el.error, hasForm()]).toEqual(["succeeded", null, false]);
+    });
+
+    it("a slow answer to abort() does not forget the payment of the next attempt", async () => {
+      await mount();
+      const gate = deferred();
+      const cancel = stripe.provider.cancelPaymentIntent;
+      stripe.provider.cancelPaymentIntent = async (id) => { await cancel(id); if (id === "pi_1") await gate.promise; };
+      const abort = el.abort();
+      await wait();
+      await el.prepare();
+      const bank = deferred();
+      stripe.onConfirm = async (id) => { await bank.promise; stripe.charge(id); };
+      const submit = el.submit();
+      await wait();
+      gate.resolve();
+      await abort;
+      ServerSocket.all[0].close();
+      bank.resolve();
+      await submit;
+      remount();
+      await until(() => el.status === "succeeded");
+      expect([stripe.intents.size, stripe.charges]).toEqual([2, ["pi_2"]]);
+    });
+
+    it("a listener that submits again when trigger is released does not reach the old form", async () => {
+      await mount();
+      stripe.onConfirm = never;
+      el.trigger = true;
+      await wait();
+      let formAtRelease: boolean | null = null;
+      el.addEventListener("stripe-checkout:trigger-changed", (e) => { if (!(e as CustomEvent).detail) formAtRelease ??= hasForm(); });
+      el.reset();
+      expect(formAtRelease).toBe(false);
     });
 
     it("abort() loses to the charge: the success is shown", async () => {
@@ -929,25 +1919,66 @@ describe("<stripe-checkout> over a WebSocket", () => {
 });
 
 describe("<stripe-checkout> with a local Core", () => {
-  it("a success reported by the webhook clears the error of the attempt before it", async () => {
-    const stripe = new StripeAccount();
+  let stripe: StripeAccount;
+  let core: StripeCore;
+  let el: WcsStripe;
+  beforeEach(async () => {
+    stripe = new StripeAccount();
     WcsStripe.setLoader(async () => stripe.stripeJs() as never);
-    const core = new StripeCore(stripe.provider, { webhookSecret: "whsec_test" });
+    core = new StripeCore(stripe.provider, { webhookSecret: "whsec_test" });
     core.registerIntentBuilder(() => ({ mode: "payment", amount: 1, currency: "jpy" }));
-    const el = document.createElement("stripe-checkout-lifecycle") as WcsStripe;
+    el = document.createElement("stripe-checkout-lifecycle") as WcsStripe;
     el.setAttribute("publishable-key", "pk_test_1");
     document.body.append(el);
-    try {
-      el.attachLocalCore(core);
-      await until(() => el.querySelector("div") !== null);
-      stripe.onConfirm = () => {};
-      await el.submit();
-      expect(el.error?.code).toBe("card_declined");
-      await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
-      expect([el.status, el.error]).toEqual(["succeeded", null]);
-    } finally {
-      el.remove();
-      WcsStripe.resetLoader();
-    }
+    el.attachLocalCore(core);
+    await until(() => el.querySelector("div") !== null);
+  });
+  afterEach(() => {
+    el.remove();
+    WcsStripe.resetLoader();
+  });
+
+  it("a success reported by the webhook clears the error of the attempt before it", async () => {
+    stripe.onConfirm = () => {};
+    await el.submit();
+    expect(el.error?.code).toBe("card_declined");
+    await core.handleWebhook(webhook("payment_intent.succeeded", "evt_1"), "sig");
+    expect([el.status, el.error]).toEqual(["succeeded", null]);
+  });
+
+  it("a decline is announced once, and not again by reset()", async () => {
+    const errors: unknown[] = [];
+    el.addEventListener("stripe-checkout:error", (e) => { if ((e as CustomEvent).detail) errors.push((e as CustomEvent).detail); });
+    stripe.onConfirm = () => {};
+    await el.submit();
+    el.reset();
+    expect(errors).toEqual([expect.objectContaining({ code: "card_declined" })]);
+  });
+
+  it("abort() of a payment that has just gone through announces no failure", async () => {
+    const errors: unknown[] = [];
+    el.addEventListener("stripe-checkout:error", (e) => { if ((e as CustomEvent).detail) errors.push((e as CustomEvent).detail); });
+    const answer = deferred();
+    stripe.onConfirm = async (id) => { stripe.charge(id); await answer.promise; };
+    const submit = el.submit();
+    await wait();
+    await el.abort();
+    answer.resolve();
+    await submit;
+    expect([el.status, errors]).toEqual(["succeeded", []]);
+  });
+
+  it("replacing an old payment that did not go through announces no failure", async () => {
+    stripe.onConfirm = never;
+    void el.submit();
+    await wait();
+    const seen: unknown[] = [];
+    el.addEventListener("stripe-checkout:status-changed", (e) => seen.push((e as CustomEvent).detail));
+    el.addEventListener("stripe-checkout:error", (e) => seen.push((e as CustomEvent).detail));
+    el.reset();
+    await el.prepare();
+    expect(seen).not.toContain("failed");
+    expect(seen.filter((v) => v && typeof v === "object")).toEqual([]);
+    expect([el.status, el.intentId]).toEqual(["collecting", "pi_2"]);
   });
 });

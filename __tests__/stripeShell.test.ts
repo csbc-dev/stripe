@@ -838,7 +838,7 @@ describe("<stripe-checkout> Shell", () => {
 
     it("surfaces confirm error and reports failure to Core", async () => {
       await el.prepare();
-      fakes.setConfirmResult({ error: { code: "card_declined", message: "Declined." } });
+      fakes.setConfirmResult({ error: { type: "card_error", code: "card_declined", message: "Declined." } });
       await el.submit();
       expect(el.status).toBe("failed");
       expect(el.error?.code).toBe("card_declined");
@@ -890,6 +890,9 @@ describe("<stripe-checkout> Shell", () => {
           decline_code: "NOT-A-TAXONOMY-TOKEN!",
           type: "Card_Error",  // PascalCase variant that the regex deliberately rejects
           message: "Declined.",
+          // Stripe's word that nothing was charged (a `type` like the one
+          // above would not count as one).
+          payment_intent: { id: "pi_shell", status: "requires_payment_method" },
         },
       });
       await el.submit();
@@ -1645,9 +1648,7 @@ describe("<stripe-checkout> Shell", () => {
       };
 
       (el as unknown as { _proxy: unknown })._proxy = proxy;
-      (el as unknown as { _remoteValues: Record<string, unknown> })._remoteValues = {
-        intentId: "pi_orphan_disconnect",
-      };
+      (el as unknown as { _preparedIntentId: string })._preparedIntentId = "pi_orphan_disconnect";
       (el as unknown as { _unbind: (() => void) | null })._unbind = () => {};
       (el as unknown as { _ws: { close: () => void } | null })._ws = { close: () => {} };
 
@@ -2116,6 +2117,8 @@ describe("<stripe-checkout> Shell", () => {
       fakes.stripeJs.confirmPayment = (async () => {
         throw new Error("confirm blew");
       }) as typeof fakes.stripeJs.confirmPayment;
+      // The throw says nothing about the charge; Stripe says there was none.
+      freshProvider.retrieveResult = { id: "pi_shell", status: "requires_payment_method", mode: "payment" };
 
       el = createEl({ mode: "payment" });
       const shellProxy = new RemoteShellProxy(freshCore, server);
@@ -2172,6 +2175,7 @@ describe("<stripe-checkout> Shell", () => {
 
       fakes.setConfirmResult({
         error: {
+          type: "card_error",
           code: "card_declined",
           message: "Declined.",
         },
@@ -2239,11 +2243,15 @@ describe("<stripe-checkout> Shell", () => {
         const amountEventsBefore = events.amount.length;
         const pmEventsBefore = events.paymentMethod.length;
 
-        // Simulate transport failure path — `_resetRemoteBusyState` is
+        // Simulate transport failure path — `_announceDisconnected` is
         // the Shell's contract entry point for "connection is gone,
         // surface state is stale". `_initRemote`'s onFail calls it
-        // before `_disposeRemote`.
-        (el as unknown as { _resetRemoteBusyState: () => void })._resetRemoteBusyState();
+        // after `_disposeRemote`, with what the connection last reported.
+        const shell = el as unknown as {
+          _remoteValues: Record<string, unknown>;
+          _announceDisconnected: (values: Record<string, unknown>, stillDisconnected: () => boolean) => void;
+        };
+        shell._announceDisconnected(shell._remoteValues, () => true);
 
         // Null transitions must have been dispatched for each bindable
         // that had a non-null value.

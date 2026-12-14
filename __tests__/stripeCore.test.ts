@@ -2785,21 +2785,21 @@ describe("StripeCore", () => {
         });
       });
 
-      it("authorizer throws → normalized to resume_not_authorized denial (raw error goes to authorizer-error event)", async () => {
+      it("authorizer throws → denied without a code, so it can be retried (raw error goes to authorizer-error event)", async () => {
         const warnings: CustomEvent[] = [];
         core.addEventListener("stripe-checkout:authorizer-error", (e) => warnings.push(e as CustomEvent));
         const raw = new Error("acl lookup failed");
         core.registerResumeAuthorizer(() => { throw raw; });
-        // The rejection the caller sees is the NORMALIZED denial — not
-        // the raw authorizer error. This prevents internal ACL /
-        // infrastructure details from leaking across the wire.
-        await expect(core.resumeIntent("pi_auth", "payment", "pi_auth_secret_ok")).rejects.toMatchObject({
-          code: "resume_not_authorized",
-        });
+        // The rejection the caller sees is a fixed message, not the raw
+        // authorizer error: internal ACL / infrastructure details must not
+        // cross the wire. No `code`: the authorizer has decided nothing
+        // (SPEC §4), and the Shell would give up the redirect URL on one.
+        const err = await core.resumeIntent("pi_auth", "payment", "pi_auth_secret_ok").catch((e: unknown) => e as Error & { code?: string });
+        expect(err).toBeInstanceOf(Error);
+        expect((err as { code?: string }).code).toBeUndefined();
         expect(core.status).toBe("idle");
-        // Observable state error is ALSO the normalized form.
-        expect(core.error?.code).toBe("resume_not_authorized");
-        expect(core.error?.message).not.toMatch(/acl lookup/);
+        expect(core.intentId).toBeNull();
+        expect(core.error).toEqual({ message: "[@csbc-dev/stripe] the resume authorizer failed; the resume was not authorized." });
         // The raw error is observable ONLY via the authorizer-error event
         // on the Core's target (server-side observability for operators).
         expect(warnings).toHaveLength(1);

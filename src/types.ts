@@ -240,13 +240,18 @@ export interface IntentCreationResult {
  * `stripe.confirmPayment` / `confirmSetup`, so `status` is `processing` while
  * the confirmation is in flight (SPEC §4). It triggers no provider call.
  *
+ * `unknown` says that the answer of the confirm call was lost (a connection
+ * error, an unexpected throw): the card may or may not have been charged. The
+ * Core asks Stripe and lands on what it finds; `error` is what to show if the
+ * payment did not go through.
+ *
  * `error` is provided when Stripe returns an error from confirmation —
  * re-sanitized by the Shell before crossing the wire so we do not leak raw
  * SDK internals.
  */
 export interface ConfirmationReport {
   intentId: string;
-  outcome: "confirming" | "succeeded" | "requires_action" | "processing" | "failed";
+  outcome: "confirming" | "unknown" | "succeeded" | "requires_action" | "processing" | "failed";
   paymentMethod?: StripePaymentMethod;
   error?: StripeError;
 }
